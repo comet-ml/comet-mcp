@@ -6,16 +6,16 @@ Provides tools for experiment management, project operations, and data analysis.
 
 import argparse
 import asyncio
+import importlib.metadata
 import json
 import os
 import signal
 import sys
-from typing import Any, Dict, List
+from typing import Optional
 
-from mcp import Tool
-from mcp.server import Server
+from mcp import types
+from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
-from mcp.types import Resource, TextResourceContents
 from opentelemetry import trace
 
 # Import our tools module and registry
@@ -29,9 +29,6 @@ from .telemetry import initialize_telemetry, shutdown_telemetry, get_tracer
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 import uvicorn
-
-# Create the server
-server = Server("comet-mcp")
 
 # Global variable to track server state for clean shutdown
 _server_task = None
@@ -60,8 +57,17 @@ def parse_args():
     return parser.parse_args()
 
 
-@server.list_tools()
-async def list_tools() -> List[Tool]:
+def _version() -> str:
+    """Return the installed comet-mcp version, or "" if it is not installed."""
+    try:
+        return importlib.metadata.version("comet-mcp")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+async def list_tools(
+    ctx: ServerRequestContext, params: Optional[types.PaginatedRequestParams]
+) -> types.ListToolsResult:
     """List available tools."""
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_tools") as span:
@@ -69,16 +75,19 @@ async def list_tools() -> List[Tool]:
             tools = registry.get_tools()
             span.set_attribute("tool.count", len(tools))
             span.set_attribute("tool.names", [tool.name for tool in tools])
-            return tools
+            return types.ListToolsResult(tools=tools)
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             raise
 
 
-@server.call_tool()
-async def call_tool(name: str, arguments: Dict[str, Any]) -> List[Dict[str, Any]]:
+async def call_tool(
+    ctx: ServerRequestContext, params: types.CallToolRequestParams
+) -> types.CallToolResult:
     """Handle tool calls."""
+    name = params.name
+    arguments = params.arguments or {}
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.call_tool") as span:
         span.set_attribute("tool.name", name)
@@ -87,19 +96,24 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[Dict[str, Any]
         try:
             result = registry.call_tool(name, arguments)
             span.set_attribute("tool.success", True)
-            span.set_attribute(
-                "tool.result_count", len(result) if isinstance(result, list) else 1
+            span.set_attribute("tool.result_count", len(result))
+            return types.CallToolResult(
+                content=[types.TextContent(text=item["text"]) for item in result]
             )
-            return result
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             span.set_attribute("tool.success", False)
-            raise
+            # Report the failure to the client as a tool error, not a protocol error.
+            return types.CallToolResult(
+                content=[types.TextContent(text=f"Error calling tool {name}: {e}")],
+                is_error=True,
+            )
 
 
-@server.list_resources()
-async def list_resources() -> List[Resource]:
+async def list_resources(
+    ctx: ServerRequestContext, params: Optional[types.PaginatedRequestParams]
+) -> types.ListResourcesResult:
     """List available resources (generated files)."""
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_resources") as span:
@@ -110,25 +124,27 @@ async def list_resources() -> List[Resource]:
             resources = []
             for uri, metadata in resources_dict.items():
                 resources.append(
-                    Resource(
+                    types.Resource(
                         uri=uri,
                         name=metadata["name"],
-                        mimeType=metadata["mimeType"],
+                        mime_type=metadata["mimeType"],
                         description=metadata.get("description", ""),
                     )
                 )
 
             span.set_attribute("resource.count", len(resources))
-            return resources
+            return types.ListResourcesResult(resources=resources)
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             raise
 
 
-@server.read_resource()
-async def read_resource(uri: str) -> TextResourceContents:
+async def read_resource(
+    ctx: ServerRequestContext, params: types.ReadResourceRequestParams
+) -> types.ReadResourceResult:
     """Read a resource by URI."""
+    uri = str(params.uri)
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.read_resource") as span:
         span.set_attribute("resource.uri", uri)
@@ -152,15 +168,30 @@ async def read_resource(uri: str) -> TextResourceContents:
             span.set_attribute("resource.mime_type", mime_type)
             span.set_attribute("resource.size_bytes", len(content.encode("utf-8")))
 
-            return TextResourceContents(
-                uri=uri,
-                mimeType=mime_type,
-                text=content,
+            return types.ReadResourceResult(
+                contents=[
+                    types.TextResourceContents(
+                        uri=uri,
+                        mime_type=mime_type,
+                        text=content,
+                    )
+                ]
             )
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             raise
+
+
+# Create the server. mcp 2.x registers handlers through the constructor.
+server = Server(
+    "comet-mcp",
+    version=_version(),
+    on_list_tools=list_tools,
+    on_call_tool=call_tool,
+    on_list_resources=list_resources,
+    on_read_resource=read_resource,
+)
 
 
 # SSE transport implementation
