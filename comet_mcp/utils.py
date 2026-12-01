@@ -88,8 +88,16 @@ class ToolRegistry:
             # Get parameter description from docstring or default
             description = self._get_param_description(func, param_name)
 
-            # Create the property schema
-            property_schema = {"type": param_type, "description": description}
+            # Create the property schema. Optional[X] also accepts null, because
+            # clients often send null for an optional argument they don't set.
+            property_schema: Dict[str, Any] = {
+                "type": (
+                    [param_type, "null"]
+                    if self._is_optional(param.annotation)
+                    else param_type
+                ),
+                "description": description,
+            }
 
             # Handle array types - add items schema
             if param_type == "array":
@@ -104,6 +112,13 @@ class ToolRegistry:
                 required.append(param_name)
 
         return {"type": "object", "properties": properties, "required": required}
+
+    @staticmethod
+    def _is_optional(annotation: Any) -> bool:
+        """Return True for Optional[X], i.e. a Union that includes None."""
+        return getattr(annotation, "__origin__", None) is Union and type(
+            None
+        ) in getattr(annotation, "__args__", ())
 
     def _get_json_type(self, annotation: Any) -> str:
         """Convert Python type annotation to JSON schema type."""
@@ -205,9 +220,14 @@ class ToolRegistry:
         return tool_info["input_schema"] if tool_info else None
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Call a tool by name with given arguments."""
+        """Call a tool by name with given arguments.
+
+        Returns a list of {"type": "text", "text": ...} items. When the tool is
+        unknown or raises, the item also has "is_error": True, so the server can
+        report the call to the client as a failed tool call.
+        """
         if name not in self._tools:
-            return [{"type": "text", "text": f"Unknown tool: {name}"}]
+            return [{"type": "text", "text": f"Unknown tool: {name}", "is_error": True}]
 
         try:
             func = self._tools[name]["function"]
@@ -267,7 +287,13 @@ The file contains the exported data in CSV format."""
                 return [{"type": "text", "text": str(result)}]
 
         except Exception as e:
-            return [{"type": "text", "text": f"Error calling tool {name}: {str(e)}"}]
+            return [
+                {
+                    "type": "text",
+                    "text": f"Error calling tool {name}: {str(e)}",
+                    "is_error": True,
+                }
+            ]
 
 
 # Global registry instance

@@ -119,12 +119,16 @@ async def call_tool(params: types.CallToolRequestParams) -> types.CallToolResult
 
         try:
             result = registry.call_tool(name, arguments)
-            span.set_attribute("tool.success", True)
+            # The registry marks an unknown tool or a tool that raised with
+            # "is_error", so the client sees a failed tool call.
+            is_error = any(item.get("is_error") for item in result)
+            span.set_attribute("tool.success", not is_error)
             span.set_attribute("tool.result_count", len(result))
             return types.CallToolResult(
                 content=[
                     types.TextContent(type="text", text=item["text"]) for item in result
-                ]
+                ],
+                isError=is_error,
             )
         except Exception as e:
             span.record_exception(e)

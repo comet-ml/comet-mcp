@@ -23,6 +23,8 @@ from comet_mcp.resources import ResourceManager
 from comet_mcp.server import MCP_V1, server
 from comet_mcp.utils import registry
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 
 @asynccontextmanager
 async def connect():
@@ -62,14 +64,53 @@ async def test_list_tools_returns_registered_tools():
     assert tool["inputSchema"]["type"] == "object"
 
 
-async def test_call_tool_returns_text_content():
+async def test_call_tool_returns_text_content(monkeypatch):
+    monkeypatch.setattr(
+        registry,
+        "call_tool",
+        lambda name, arguments: [{"type": "text", "text": "tool output"}],
+    )
+
     async with connect() as client:
-        result = dump(await client.call_tool("no_such_tool", {}))
+        result = dump(await client.call_tool("list_experiments", {}))
 
     assert result["isError"] is False
     assert len(result["content"]) == 1
     assert result["content"][0]["type"] == "text"
+    assert result["content"][0]["text"] == "tool output"
+
+
+async def test_call_tool_reports_unknown_tool_as_tool_error():
+    async with connect() as client:
+        result = dump(await client.call_tool("no_such_tool", {}))
+
+    assert result["isError"] is True
+    assert len(result["content"]) == 1
     assert result["content"][0]["text"] == "Unknown tool: no_such_tool"
+
+
+async def test_call_tool_reports_tool_exception_as_tool_error(monkeypatch):
+    def failing_tool() -> str:
+        """A tool that always fails."""
+        raise RuntimeError("comet is down")
+
+    monkeypatch.setitem(
+        registry._tools,
+        "failing_tool",
+        {
+            "function": failing_tool,
+            "description": "A tool that always fails.",
+            "input_schema": registry._generate_input_schema(failing_tool),
+        },
+    )
+
+    async with connect() as client:
+        result = dump(await client.call_tool("failing_tool", {}))
+
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == (
+        "Error calling tool failing_tool: comet is down"
+    )
 
 
 async def test_call_tool_reports_unexpected_failure_as_tool_error(monkeypatch):
@@ -88,7 +129,9 @@ async def test_call_tool_reports_unexpected_failure_as_tool_error(monkeypatch):
 async def test_call_tool_rejects_arguments_that_fail_the_input_schema(monkeypatch):
     calls = []
     monkeypatch.setattr(registry, "call_tool", lambda *args: calls.append(args))
-    assert "project_name" in registry.get_input_schema("get_project_details")["required"]
+    assert (
+        "project_name" in registry.get_input_schema("get_project_details")["required"]
+    )
 
     async with connect() as client:
         result = dump(await client.call_tool("get_project_details", {}))
@@ -97,6 +140,36 @@ async def test_call_tool_rejects_arguments_that_fail_the_input_schema(monkeypatc
     assert result["content"][0]["text"].startswith("Input validation error:")
     assert "project_name" in result["content"][0]["text"]
     assert calls == []
+
+
+async def test_call_tool_accepts_null_for_optional_arguments(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        registry,
+        "call_tool",
+        lambda name, arguments: calls.append(arguments)
+        or [{"type": "text", "text": "ok"}],
+    )
+
+    async with connect() as client:
+        result = dump(
+            await client.call_tool(
+                "get_project_details", {"project_name": "p", "workspace": None}
+            )
+        )
+
+    assert result["isError"] is False
+    assert calls == [{"project_name": "p", "workspace": None}]
+
+
+async def test_list_tools_marks_optional_arguments_nullable():
+    async with connect() as client:
+        result = await client.list_tools()
+
+    tool = dump(next(t for t in result.tools if t.name == "get_project_details"))
+    properties = tool["inputSchema"]["properties"]
+    assert properties["workspace"]["type"] == ["string", "null"]
+    assert properties["project_name"]["type"] == "string"
 
 
 async def test_list_and_read_resource(resource_manager):
@@ -130,6 +203,11 @@ def test_stdio_server_writes_only_protocol_messages_to_stdout(tmp_path):
         "COMET_API_KEY": os.environ.get("COMET_API_KEY", "placeholder-key"),
         # Flush every write, so that output cannot hide in a buffer.
         "PYTHONUNBUFFERED": "1",
+        # The server runs from tmp_path, so make comet_mcp importable even
+        # when the package is not installed.
+        "PYTHONPATH": os.pathsep.join(
+            filter(None, [REPO_ROOT, os.environ.get("PYTHONPATH")])
+        ),
     }
     result = subprocess.run(
         [sys.executable, "-m", "comet_mcp.server", "--transport", "stdio"],
