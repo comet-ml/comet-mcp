@@ -1,18 +1,42 @@
 """
 Protocol tests for the MCP server handlers.
 
-These tests connect an in-process mcp Client to ``comet_mcp.server.server``,
+These tests connect an in-process mcp client to ``comet_mcp.server.server``,
 so they exercise the handler registration and result types of the installed
-mcp SDK. They do not need a Comet API key.
+mcp SDK. They run on mcp 1.x and 2.x, and they do not need a Comet API key.
+
+The result models use camelCase fields on mcp 1.x (``isError``) and
+snake_case fields with camelCase aliases on mcp 2.x (``is_error``), so the
+tests compare ``model_dump(by_alias=True)``, which is the same on both.
 """
 
+from contextlib import asynccontextmanager
+
 import pytest
-from mcp import Client
 
 import comet_mcp.resources as resources_module
 from comet_mcp.resources import ResourceManager
-from comet_mcp.server import server
+from comet_mcp.server import MCP_V1, server
 from comet_mcp.utils import registry
+
+
+@asynccontextmanager
+async def connect():
+    """Yield an initialized in-process client session for the installed mcp."""
+    if MCP_V1:
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(server) as session:
+            yield session
+    else:
+        from mcp import Client
+
+        async with Client(server) as client:
+            yield client
+
+
+def dump(model):
+    return model.model_dump(by_alias=True, mode="json")
 
 
 @pytest.fixture
@@ -24,22 +48,24 @@ def resource_manager(tmp_path, monkeypatch):
 
 
 async def test_list_tools_returns_registered_tools():
-    async with Client(server) as client:
+    async with connect() as client:
         result = await client.list_tools()
 
     names = {tool.name for tool in result.tools}
     assert names == {tool.name for tool in registry.get_tools()}
     assert "list_experiments" in names
+    tool = dump(next(t for t in result.tools if t.name == "list_experiments"))
+    assert tool["inputSchema"]["type"] == "object"
 
 
 async def test_call_tool_returns_text_content():
-    async with Client(server) as client:
-        result = await client.call_tool("no_such_tool", {})
+    async with connect() as client:
+        result = dump(await client.call_tool("no_such_tool", {}))
 
-    assert not result.is_error
-    assert len(result.content) == 1
-    assert result.content[0].type == "text"
-    assert result.content[0].text == "Unknown tool: no_such_tool"
+    assert result["isError"] is False
+    assert len(result["content"]) == 1
+    assert result["content"][0]["type"] == "text"
+    assert result["content"][0]["text"] == "Unknown tool: no_such_tool"
 
 
 async def test_call_tool_reports_unexpected_failure_as_tool_error(monkeypatch):
@@ -48,21 +74,43 @@ async def test_call_tool_reports_unexpected_failure_as_tool_error(monkeypatch):
 
     monkeypatch.setattr(registry, "call_tool", boom)
 
-    async with Client(server) as client:
-        result = await client.call_tool("list_experiments", {})
+    async with connect() as client:
+        result = dump(await client.call_tool("list_experiments", {}))
 
-    assert result.is_error
-    assert "registry failure" in result.content[0].text
+    assert result["isError"] is True
+    assert "registry failure" in result["content"][0]["text"]
+
+
+async def test_call_tool_rejects_arguments_that_fail_the_input_schema(monkeypatch):
+    calls = []
+    monkeypatch.setattr(registry, "call_tool", lambda *args: calls.append(args))
+    assert "project_name" in registry.get_input_schema("get_project_details")["required"]
+
+    async with connect() as client:
+        result = dump(await client.call_tool("get_project_details", {}))
+
+    assert result["isError"] is True
+    assert result["content"][0]["text"].startswith("Input validation error:")
+    assert "project_name" in result["content"][0]["text"]
+    assert calls == []
 
 
 async def test_list_and_read_resource(resource_manager):
     uri = resource_manager.create_file("export.csv", b"a,b\n1,2\n")
 
-    async with Client(server) as client:
-        listed = await client.list_resources()
-        read = await client.read_resource(uri)
+    async with connect() as client:
+        listed = dump(await client.list_resources())
+        read = dump(await client.read_resource(uri))
 
-    assert uri in [str(resource.uri) for resource in listed.resources]
-    assert len(read.contents) == 1
-    assert read.contents[0].text == "a,b\n1,2\n"
-    assert read.contents[0].mime_type == "text/csv"
+    assert uri in [resource["uri"] for resource in listed["resources"]]
+    assert len(read["contents"]) == 1
+    assert read["contents"][0]["uri"] == uri
+    assert read["contents"][0]["text"] == "a,b\n1,2\n"
+    assert read["contents"][0]["mimeType"] == "text/csv"
+
+
+async def test_server_advertises_tools_and_resources():
+    capabilities = dump(server.create_initialization_options().capabilities)
+
+    assert capabilities["tools"] is not None
+    assert capabilities["resources"] is not None

@@ -191,6 +191,11 @@ class ToolRegistry:
             )
         return tools
 
+    def get_input_schema(self, name: str) -> Optional[Dict[str, Any]]:
+        """Return the JSON input schema of a tool, or None for an unknown tool."""
+        tool_info = self._tools.get(name)
+        return tool_info["input_schema"] if tool_info else None
+
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Call a tool by name with given arguments."""
         if name not in self._tools:

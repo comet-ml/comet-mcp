@@ -4,6 +4,8 @@ Comet ML MCP Server - Model Context Protocol server for Comet ML integration.
 Provides tools for experiment management, project operations, and data analysis.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import importlib.metadata
@@ -11,10 +13,11 @@ import json
 import os
 import signal
 import sys
-from typing import Optional
+from typing import Any, Awaitable, Callable, Optional
 
+import jsonschema
 from mcp import types
-from mcp.server import Server, ServerRequestContext
+from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from opentelemetry import trace
 
@@ -65,9 +68,12 @@ def _version() -> str:
         return ""
 
 
-async def list_tools(
-    ctx: ServerRequestContext, params: Optional[types.PaginatedRequestParams]
-) -> types.ListToolsResult:
+# The handlers below take the request params and return a full result object.
+# _create_server() registers them in the form that the installed mcp version
+# expects.
+
+
+async def list_tools(params: Optional[Any]) -> types.ListToolsResult:
     """List available tools."""
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_tools") as span:
@@ -82,9 +88,7 @@ async def list_tools(
             raise
 
 
-async def call_tool(
-    ctx: ServerRequestContext, params: types.CallToolRequestParams
-) -> types.CallToolResult:
+async def call_tool(params: types.CallToolRequestParams) -> types.CallToolResult:
     """Handle tool calls."""
     name = params.name
     arguments = params.arguments or {}
@@ -93,27 +97,43 @@ async def call_tool(
         span.set_attribute("tool.name", name)
         span.set_attribute("tool.arguments", json.dumps(arguments))
 
+        # The mcp 1.x call_tool decorator validated arguments against the tool's
+        # input schema, and the mcp 2.x low-level server does not. Validate here
+        # so both versions reject bad arguments in the same way.
+        input_schema = registry.get_input_schema(name)
+        if input_schema is not None:
+            try:
+                jsonschema.validate(instance=arguments, schema=input_schema)
+            except jsonschema.ValidationError as e:
+                span.set_attribute("tool.success", False)
+                return _tool_error(f"Input validation error: {e.message}")
+
         try:
             result = registry.call_tool(name, arguments)
             span.set_attribute("tool.success", True)
             span.set_attribute("tool.result_count", len(result))
             return types.CallToolResult(
-                content=[types.TextContent(text=item["text"]) for item in result]
+                content=[
+                    types.TextContent(type="text", text=item["text"]) for item in result
+                ]
             )
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             span.set_attribute("tool.success", False)
             # Report the failure to the client as a tool error, not a protocol error.
-            return types.CallToolResult(
-                content=[types.TextContent(text=f"Error calling tool {name}: {e}")],
-                is_error=True,
-            )
+            return _tool_error(f"Error calling tool {name}: {e}")
 
 
-async def list_resources(
-    ctx: ServerRequestContext, params: Optional[types.PaginatedRequestParams]
-) -> types.ListResourcesResult:
+def _tool_error(message: str) -> types.CallToolResult:
+    """Build a tool error result. The client sees it as a failed tool call."""
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=message)],
+        isError=True,
+    )
+
+
+async def list_resources(params: Optional[Any]) -> types.ListResourcesResult:
     """List available resources (generated files)."""
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_resources") as span:
@@ -127,7 +147,7 @@ async def list_resources(
                     types.Resource(
                         uri=uri,
                         name=metadata["name"],
-                        mime_type=metadata["mimeType"],
+                        mimeType=metadata["mimeType"],
                         description=metadata.get("description", ""),
                     )
                 )
@@ -141,7 +161,7 @@ async def list_resources(
 
 
 async def read_resource(
-    ctx: ServerRequestContext, params: types.ReadResourceRequestParams
+    params: types.ReadResourceRequestParams,
 ) -> types.ReadResourceResult:
     """Read a resource by URI."""
     uri = str(params.uri)
@@ -172,7 +192,7 @@ async def read_resource(
                 contents=[
                     types.TextResourceContents(
                         uri=uri,
-                        mime_type=mime_type,
+                        mimeType=mime_type,
                         text=content,
                     )
                 ]
@@ -183,15 +203,65 @@ async def read_resource(
             raise
 
 
-# Create the server. mcp 2.x registers handlers through the constructor.
-server = Server(
-    "comet-mcp",
-    version=_version(),
-    on_list_tools=list_tools,
-    on_call_tool=call_tool,
-    on_list_resources=list_resources,
-    on_read_resource=read_resource,
-)
+# mcp 1.x registers handlers with decorators such as @server.list_tools().
+# mcp 2.x removed the decorators and takes on_* handlers in the constructor.
+MCP_V1 = hasattr(Server, "list_tools")
+
+_Handler = Callable[[Any], Awaitable[Any]]
+
+
+def _v1_request_handler(handler: _Handler) -> Callable[[Any], Awaitable[Any]]:
+    """Adapt a handler to the mcp 1.x request handler contract."""
+
+    async def run(request: Any) -> Any:
+        params = request.params if request is not None else None
+        return types.ServerResult(await handler(params))
+
+    return run
+
+
+def _v2_request_handler(handler: _Handler) -> Callable[[Any, Any], Awaitable[Any]]:
+    """Adapt a handler to the mcp 2.x on_* handler contract."""
+
+    async def run(ctx: Any, params: Any) -> Any:
+        return await handler(params)
+
+    return run
+
+
+def _create_server() -> Server:
+    """Create the MCP server and register the handlers for the installed mcp."""
+    version = _version()
+
+    if not MCP_V1:
+        # mcp 2.x: give the handlers to the constructor.
+        return Server(
+            "comet-mcp",
+            version=version,
+            on_list_tools=_v2_request_handler(list_tools),
+            on_call_tool=_v2_request_handler(call_tool),
+            on_list_resources=_v2_request_handler(list_resources),
+            on_read_resource=_v2_request_handler(read_resource),
+        )
+
+    # mcp 1.x: the decorators wrap a handler and store it in
+    # Server.request_handlers. Store the handlers there directly, so that both
+    # versions run the same handler code: a 1.x request handler takes the
+    # request and returns a ServerResult. The server advertises its
+    # capabilities from the keys of this table.
+    v1_server = Server("comet-mcp", version=version)
+    v1_server.request_handlers.update(
+        {
+            types.ListToolsRequest: _v1_request_handler(list_tools),
+            types.CallToolRequest: _v1_request_handler(call_tool),
+            types.ListResourcesRequest: _v1_request_handler(list_resources),
+            types.ReadResourceRequest: _v1_request_handler(read_resource),
+        }
+    )
+    return v1_server
+
+
+server = _create_server()
 
 
 # SSE transport implementation
