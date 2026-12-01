@@ -14,14 +14,22 @@ concurrency:
 
 jobs:
   unit:
-    name: Unit tests (Python ${{ matrix.python-version }})
+    name: Unit tests (Python ${{ matrix.python-version }}, mcp ${{ matrix.mcp.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # mcp requires Python 3.10+
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        # The server supports both mcp majors (see MCP_V1 in server.py), so
+        # test both. A plain install resolves mcp 2.x; users with another
+        # package that needs mcp<2 get 1.x.
+        mcp:
+          - name: "1.x"
+            spec: "mcp>=1.22.0,<2"
+          - name: "2.x"
+            spec: "mcp>=2,<3"
     env:
       # tools.py creates comet_ml.API() at import time, which needs a key.
       # Unit tests mock the API and make no network calls, so a dummy is enough.
@@ -36,11 +44,12 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
-        # TODO: remove the mcp<2 pin once the server supports mcp 2.x (PR #19),
-        # and test both mcp 1.x and 2.x in the matrix instead.
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]" "mcp<2"
+          pip install -e ".[dev]" "${{ matrix.mcp.spec }}"
+
+      - name: Show mcp version
+        run: pip show mcp | grep -i '^version'
 
       - name: Run unit tests
         run: pytest tests/unit
