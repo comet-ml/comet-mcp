@@ -731,8 +731,12 @@ def validate_project(
 @_instrument_tool
 def get_experiment_summary(experiment_id: str) -> Dict[str, Any]:
     """
-    Get a summary of experiment performance with final/best metric values.
-    Use this for performance comparison and final results analysis.
+    Get a summary of experiment performance with final, minimum, and maximum
+    metric values. Use this for performance comparison and final results analysis.
+
+    The "best" value of a metric depends on its direction: for metrics where
+    lower is better (e.g. loss, error, perplexity) use min_metrics; for metrics
+    where higher is better (e.g. accuracy, F1, AUC) use max_metrics.
 
     Args:
         experiment_id: The ID of the experiment to retrieve summary for
@@ -742,8 +746,14 @@ def get_experiment_summary(experiment_id: str) -> Dict[str, Any]:
         - id: Unique experiment identifier
         - name: Human-readable experiment name
         - status: Current experiment state
-        - final_metrics: Dictionary of final/best metric values
-        - best_metrics: Dictionary of best metric values achieved during training
+        - final_metrics: Dictionary of the last logged value of each metric
+        - min_metrics: Dictionary of the minimum value of each metric during the run
+          (None if not reported)
+        - max_metrics: Dictionary of the maximum value of each metric during the run
+          (None if not reported)
+        - best_metrics: Deprecated; kept for backwards compatibility. Always the
+          maximum value, which is NOT the best value for lower-is-better metrics
+          such as loss. Prefer min_metrics / max_metrics.
         - created_at: Formatted timestamp when experiment was created
         - updated_at: Formatted timestamp when experiment was last updated
     """
@@ -753,15 +763,19 @@ def get_experiment_summary(experiment_id: str) -> Dict[str, Any]:
         if not experiment:
             raise Exception(f"Experiment with ID '{experiment_id}' not found.")
 
-        # Get final metrics
-        final_metrics = {}
-        best_metrics = {}
+        final_metrics: Dict[str, Any] = {}
+        min_metrics: Dict[str, Any] = {}
+        max_metrics: Dict[str, Any] = {}
+        best_metrics: Dict[str, Any] = {}
 
         metrics_summary = experiment.get_metrics_summary()
         if metrics_summary:
             for metric in metrics_summary:
                 metric_name = metric["name"]
                 final_metrics[metric_name] = metric.get("valueCurrent", 0)
+                min_metrics[metric_name] = metric.get("valueMin")
+                max_metrics[metric_name] = metric.get("valueMax")
+                # Deprecated: unchanged legacy behavior for existing callers
                 best_metrics[metric_name] = metric.get(
                     "valueMax", metric.get("valueCurrent", 0)
                 )
@@ -772,6 +786,8 @@ def get_experiment_summary(experiment_id: str) -> Dict[str, Any]:
             "status": experiment.get_state(),
             "final_metrics": final_metrics,
             "best_metrics": best_metrics,
+            "min_metrics": min_metrics,
+            "max_metrics": max_metrics,
             "created_at": format_datetime(experiment.start_server_timestamp),
             "updated_at": format_datetime(
                 experiment.end_server_timestamp or experiment.start_server_timestamp
