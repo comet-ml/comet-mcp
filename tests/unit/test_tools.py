@@ -19,6 +19,7 @@ from comet_mcp.tools import (
     get_all_experiments_summary,
     get_experiment_code,
     get_experiment_output,
+    get_experiment_summary,
 )
 from comet_mcp.session import session_context
 
@@ -1002,7 +1003,9 @@ class TestGetExperimentOutput:
     def test_get_experiment_output_success(self, mock_get_api):
         """Test successful retrieval of experiment output."""
         mock_experiment = Mock()
-        mock_experiment.get_output.return_value = "Epoch 1/10\nLoss: 0.5\nEpoch 2/10\nLoss: 0.3\n"
+        mock_experiment.get_output.return_value = (
+            "Epoch 1/10\nLoss: 0.5\nEpoch 2/10\nLoss: 0.3\n"
+        )
 
         mock_api = Mock()
         mock_api.get_experiment_by_key.return_value = mock_experiment
@@ -1122,6 +1125,109 @@ class TestUpdatedListExperiments:
             page=1,
             page_size=10,
         )
+
+
+class TestGetExperimentSummary:
+    """Test cases for get_experiment_summary tool."""
+
+    def setup_method(self):
+        """Set up test fixtures before each test method."""
+        session_context.reset()
+        session_context.initialize()
+        from comet_mcp.tools import _clear_cache
+
+        _clear_cache()
+
+    def _mock_api(self, mock_get_api, metrics_summary):
+        mock_experiment = Mock()
+        mock_experiment.id = "exp123"
+        mock_experiment.name = "Summary Experiment"
+        mock_experiment.get_state.return_value = "completed"
+        mock_experiment.start_server_timestamp = datetime(2024, 1, 1, 12, 0, 0)
+        mock_experiment.end_server_timestamp = datetime(2024, 1, 2, 12, 0, 0)
+        mock_experiment.get_metrics_summary.return_value = metrics_summary
+        mock_api = Mock()
+        mock_api.get_experiment_by_key.return_value = mock_experiment
+        mock_get_api.return_value.__enter__.return_value = mock_api
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_min_and_max_metrics(self, mock_get_api):
+        """min_metrics/max_metrics report Comet's valueMin/valueMax."""
+        self._mock_api(
+            mock_get_api,
+            [
+                {
+                    "name": "val_loss",
+                    "valueCurrent": 0.6,
+                    "valueMin": 0.4,
+                    "valueMax": 2.3,
+                },
+                {
+                    "name": "accuracy",
+                    "valueCurrent": 0.9,
+                    "valueMin": 0.1,
+                    "valueMax": 0.92,
+                },
+            ],
+        )
+
+        result = get_experiment_summary("exp123")
+
+        assert result["final_metrics"] == {"val_loss": 0.6, "accuracy": 0.9}
+        assert result["min_metrics"] == {"val_loss": 0.4, "accuracy": 0.1}
+        assert result["max_metrics"] == {"val_loss": 2.3, "accuracy": 0.92}
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_legacy_fields_unchanged(self, mock_get_api):
+        """best_metrics and final_metrics keep their original behavior."""
+        self._mock_api(
+            mock_get_api,
+            [
+                {
+                    "name": "val_loss",
+                    "valueCurrent": 0.6,
+                    "valueMin": 0.4,
+                    "valueMax": 2.3,
+                },
+                {"name": "only_current", "valueCurrent": 5},
+                {"name": "empty"},
+            ],
+        )
+
+        result = get_experiment_summary("exp123")
+
+        # best_metrics is still valueMax, falling back to valueCurrent, then 0
+        assert result["best_metrics"] == {
+            "val_loss": 2.3,
+            "only_current": 5,
+            "empty": 0,
+        }
+        assert result["final_metrics"] == {
+            "val_loss": 0.6,
+            "only_current": 5,
+            "empty": 0,
+        }
+        # New fields report missing values as None rather than a fake 0
+        assert result["min_metrics"] == {
+            "val_loss": 0.4,
+            "only_current": None,
+            "empty": None,
+        }
+        assert result["max_metrics"] == {
+            "val_loss": 2.3,
+            "only_current": None,
+            "empty": None,
+        }
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_no_metrics(self, mock_get_api):
+        """All metric dictionaries are empty when there are no metrics."""
+        self._mock_api(mock_get_api, None)
+
+        result = get_experiment_summary("exp123")
+
+        for key in ("final_metrics", "best_metrics", "min_metrics", "max_metrics"):
+            assert result[key] == {}
 
 
 if __name__ == "__main__":
