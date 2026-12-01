@@ -4,18 +4,21 @@ Comet ML MCP Server - Model Context Protocol server for Comet ML integration.
 Provides tools for experiment management, project operations, and data analysis.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
+import importlib.metadata
 import json
 import os
 import signal
 import sys
-from typing import Any, Dict, List
+from typing import Any, Awaitable, Callable, Optional
 
-from mcp import Tool
+import jsonschema
+from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Resource, TextResourceContents
 from opentelemetry import trace
 
 # Import our tools module and registry
@@ -30,8 +33,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 import uvicorn
 
-# Create the server
-server = Server("comet-mcp")
+def _log(message: str) -> None:
+    """Print a diagnostic message to stderr.
+
+    Use stderr, never stdout: with the stdio transport, stdout carries the MCP
+    protocol messages, and other output there breaks clients.
+    """
+    print(message, file=sys.stderr)
+
 
 # Global variable to track server state for clean shutdown
 _server_task = None
@@ -60,8 +69,20 @@ def parse_args():
     return parser.parse_args()
 
 
-@server.list_tools()
-async def list_tools() -> List[Tool]:
+def _version() -> str:
+    """Return the installed comet-mcp version, or "" if it is not installed."""
+    try:
+        return importlib.metadata.version("comet-mcp")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+# The handlers below take the request params and return a full result object.
+# _create_server() registers them in the form that the installed mcp version
+# expects.
+
+
+async def list_tools(params: Optional[Any]) -> types.ListToolsResult:
     """List available tools."""
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_tools") as span:
@@ -69,37 +90,63 @@ async def list_tools() -> List[Tool]:
             tools = registry.get_tools()
             span.set_attribute("tool.count", len(tools))
             span.set_attribute("tool.names", [tool.name for tool in tools])
-            return tools
+            return types.ListToolsResult(tools=tools)
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             raise
 
 
-@server.call_tool()
-async def call_tool(name: str, arguments: Dict[str, Any]) -> List[Dict[str, Any]]:
+async def call_tool(params: types.CallToolRequestParams) -> types.CallToolResult:
     """Handle tool calls."""
+    name = params.name
+    arguments = params.arguments or {}
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.call_tool") as span:
         span.set_attribute("tool.name", name)
         span.set_attribute("tool.arguments", json.dumps(arguments))
 
+        # The mcp 1.x call_tool decorator validated arguments against the tool's
+        # input schema, and the mcp 2.x low-level server does not. Validate here
+        # so both versions reject bad arguments in the same way.
+        input_schema = registry.get_input_schema(name)
+        if input_schema is not None:
+            try:
+                jsonschema.validate(instance=arguments, schema=input_schema)
+            except jsonschema.ValidationError as e:
+                span.set_attribute("tool.success", False)
+                return _tool_error(f"Input validation error: {e.message}")
+
         try:
             result = registry.call_tool(name, arguments)
-            span.set_attribute("tool.success", True)
-            span.set_attribute(
-                "tool.result_count", len(result) if isinstance(result, list) else 1
+            # The registry marks an unknown tool or a tool that raised with
+            # "is_error", so the client sees a failed tool call.
+            is_error = any(item.get("is_error") for item in result)
+            span.set_attribute("tool.success", not is_error)
+            span.set_attribute("tool.result_count", len(result))
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(type="text", text=item["text"]) for item in result
+                ],
+                isError=is_error,
             )
-            return result
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             span.set_attribute("tool.success", False)
-            raise
+            # Report the failure to the client as a tool error, not a protocol error.
+            return _tool_error(f"Error calling tool {name}: {e}")
 
 
-@server.list_resources()
-async def list_resources() -> List[Resource]:
+def _tool_error(message: str) -> types.CallToolResult:
+    """Build a tool error result. The client sees it as a failed tool call."""
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=message)],
+        isError=True,
+    )
+
+
+async def list_resources(params: Optional[Any]) -> types.ListResourcesResult:
     """List available resources (generated files)."""
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_resources") as span:
@@ -110,7 +157,7 @@ async def list_resources() -> List[Resource]:
             resources = []
             for uri, metadata in resources_dict.items():
                 resources.append(
-                    Resource(
+                    types.Resource(
                         uri=uri,
                         name=metadata["name"],
                         mimeType=metadata["mimeType"],
@@ -119,16 +166,18 @@ async def list_resources() -> List[Resource]:
                 )
 
             span.set_attribute("resource.count", len(resources))
-            return resources
+            return types.ListResourcesResult(resources=resources)
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             raise
 
 
-@server.read_resource()
-async def read_resource(uri: str) -> TextResourceContents:
+async def read_resource(
+    params: types.ReadResourceRequestParams,
+) -> types.ReadResourceResult:
     """Read a resource by URI."""
+    uri = str(params.uri)
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.read_resource") as span:
         span.set_attribute("resource.uri", uri)
@@ -152,15 +201,80 @@ async def read_resource(uri: str) -> TextResourceContents:
             span.set_attribute("resource.mime_type", mime_type)
             span.set_attribute("resource.size_bytes", len(content.encode("utf-8")))
 
-            return TextResourceContents(
-                uri=uri,
-                mimeType=mime_type,
-                text=content,
+            return types.ReadResourceResult(
+                contents=[
+                    types.TextResourceContents(
+                        uri=uri,
+                        mimeType=mime_type,
+                        text=content,
+                    )
+                ]
             )
         except Exception as e:
             span.record_exception(e)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
             raise
+
+
+# mcp 1.x registers handlers with decorators such as @server.list_tools().
+# mcp 2.x removed the decorators and takes on_* handlers in the constructor.
+MCP_V1 = hasattr(Server, "list_tools")
+
+_Handler = Callable[[Any], Awaitable[Any]]
+
+
+def _v1_request_handler(handler: _Handler) -> Callable[[Any], Awaitable[Any]]:
+    """Adapt a handler to the mcp 1.x request handler contract."""
+
+    async def run(request: Any) -> Any:
+        params = request.params if request is not None else None
+        return types.ServerResult(await handler(params))
+
+    return run
+
+
+def _v2_request_handler(handler: _Handler) -> Callable[[Any, Any], Awaitable[Any]]:
+    """Adapt a handler to the mcp 2.x on_* handler contract."""
+
+    async def run(ctx: Any, params: Any) -> Any:
+        return await handler(params)
+
+    return run
+
+
+def _create_server() -> Server:
+    """Create the MCP server and register the handlers for the installed mcp."""
+    version = _version()
+
+    if not MCP_V1:
+        # mcp 2.x: give the handlers to the constructor.
+        return Server(
+            "comet-mcp",
+            version=version,
+            on_list_tools=_v2_request_handler(list_tools),
+            on_call_tool=_v2_request_handler(call_tool),
+            on_list_resources=_v2_request_handler(list_resources),
+            on_read_resource=_v2_request_handler(read_resource),
+        )
+
+    # mcp 1.x: the decorators wrap a handler and store it in
+    # Server.request_handlers. Store the handlers there directly, so that both
+    # versions run the same handler code: a 1.x request handler takes the
+    # request and returns a ServerResult. The server advertises its
+    # capabilities from the keys of this table.
+    v1_server = Server("comet-mcp", version=version)
+    v1_server.request_handlers.update(
+        {
+            types.ListToolsRequest: _v1_request_handler(list_tools),
+            types.CallToolRequest: _v1_request_handler(call_tool),
+            types.ListResourcesRequest: _v1_request_handler(list_resources),
+            types.ReadResourceRequest: _v1_request_handler(read_resource),
+        }
+    )
+    return v1_server
+
+
+server = _create_server()
 
 
 # SSE transport implementation
@@ -179,7 +293,7 @@ async def sse_endpoint():
         # Add client to the set
         client_id = id(asyncio.current_task())
         _sse_clients.add(client_id)
-        print(f"🔌 SSE client connected: {client_id}")
+        _log(f"🔌 SSE client connected: {client_id}")
 
         try:
             while True:
@@ -191,7 +305,7 @@ async def sse_endpoint():
                     # Send keepalive
                     yield f"data: {json.dumps({'type': 'keepalive'})}\n\n"
         except asyncio.CancelledError:
-            print(f"🔌 SSE client disconnected: {client_id}")
+            _log(f"🔌 SSE client disconnected: {client_id}")
         finally:
             _sse_clients.discard(client_id)
 
@@ -212,7 +326,7 @@ async def message_endpoint(request: Request):
     """HTTP POST endpoint for client-to-server communication."""
     try:
         data = await request.json()
-        print(f"📨 Received message: {data}")
+        _log(f"📨 Received message: {data}")
 
         # Process the message through the MCP server
         # This is a simplified implementation - in a real scenario,
@@ -224,7 +338,7 @@ async def message_endpoint(request: Request):
 
         return {"status": "success", "message": "Message processed"}
     except Exception as e:
-        print(f"❌ Error processing message: {e}")
+        _log(f"❌ Error processing message: {e}")
         return {"status": "error", "message": str(e)}
 
 
@@ -236,10 +350,10 @@ async def health_check():
 
 async def start_sse_server(host: str, port: int):
     """Start the SSE server."""
-    print(f"🚀 Starting SSE server on {host}:{port}")
-    print(f"📡 SSE endpoint: http://{host}:{port}/sse")
-    print(f"📨 Messages endpoint: http://{host}:{port}/messages")
-    print(f"🏥 Health check: http://{host}:{port}/health")
+    _log(f"🚀 Starting SSE server on {host}:{port}")
+    _log(f"📡 SSE endpoint: http://{host}:{port}/sse")
+    _log(f"📨 Messages endpoint: http://{host}:{port}/messages")
+    _log(f"🏥 Health check: http://{host}:{port}/health")
 
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
     server_instance = uvicorn.Server(config)
@@ -248,7 +362,7 @@ async def start_sse_server(host: str, port: int):
 
 def signal_handler(signum, frame):
     """Handle shutdown signals gracefully."""
-    print("\n🛑 Received shutdown signal, cleaning up...")
+    _log("\n🛑 Received shutdown signal, cleaning up...")
     if _server_task and not _server_task.done():
         _server_task.cancel()
     # Force immediate exit to avoid waiting for stdin
@@ -275,8 +389,8 @@ async def main():
             "server.port", args.port if args.transport == "sse" else 0
         )
 
-        print("🚀 Comet MCP Server Starting...")
-        print(f"🚌 Transport: {args.transport}")
+        _log("🚀 Comet MCP Server Starting...")
+        _log(f"🚌 Transport: {args.transport}")
 
         # Set up signal handlers for clean shutdown
         signal.signal(signal.SIGINT, signal_handler)
@@ -287,18 +401,18 @@ async def main():
             try:
                 initialize_session()
                 session_span.set_attribute("session.initialized", True)
-                print("✓ Comet ML session initialized")
+                _log("✓ Comet ML session initialized")
             except Exception as e:
                 session_span.record_exception(e)
                 session_span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
                 session_span.set_attribute("session.initialized", False)
-                print(f"⚠️  Comet ML session initialization failed: {e}")
-                print("   Tools requiring comet_ml.API() will not be available")
+                _log(f"⚠️  Comet ML session initialization failed: {e}")
+                _log("   Tools requiring comet_ml.API() will not be available")
 
         tools = registry.get_tools()
         startup_span.set_attribute("server.tool_count", len(tools))
         startup_span.set_attribute("server.tool_names", [tool.name for tool in tools])
-        print(f"🔧 Available Comet ML tools: {[tool.name for tool in tools]}")
+        _log(f"🔧 Available Comet ML tools: {[tool.name for tool in tools]}")
 
         try:
             with tracer.start_as_current_span("server.run") as run_span:
@@ -325,20 +439,20 @@ async def main():
                             f"Unknown transport: {args.transport}",
                         )
                     )
-                    print(f"❌ Unknown transport: {args.transport}")
+                    _log(f"❌ Unknown transport: {args.transport}")
                     sys.exit(1)
         except asyncio.CancelledError:
-            print("🛑 Server shutdown completed")
+            _log("🛑 Server shutdown completed")
             # Force immediate exit to avoid waiting for stdin
             os._exit(0)
         except KeyboardInterrupt:
-            print("\n🛑 Received keyboard interrupt, shutting down...")
+            _log("\n🛑 Received keyboard interrupt, shutting down...")
             # Force immediate exit to avoid waiting for stdin
             os._exit(0)
         except Exception as e:
             startup_span.record_exception(e)
             startup_span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
-            print(f"❌ Server error: {e}")
+            _log(f"❌ Server error: {e}")
             raise
         finally:
             # Shutdown telemetry
