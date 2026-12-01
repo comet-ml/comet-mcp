@@ -69,8 +69,12 @@ class TestE2ETools:
     def test_list_experiments(self):
         """Test listing experiments with real data (using project filter for speed)."""
         # Use project filter to limit scope and make it much faster
-        experiments = list_experiments(project_name=TEST_PROJECT_NAME, page=1, page_size=1)
+        result = list_experiments(project_name=TEST_PROJECT_NAME, page=1, page_size=1)
         
+        assert isinstance(result, dict)
+        assert result["project"] == TEST_PROJECT_NAME
+        assert "workspace" in result
+        experiments = result["experiments"]
         assert isinstance(experiments, list)
         # Should have at least one experiment
         assert len(experiments) > 0
@@ -89,8 +93,12 @@ class TestE2ETools:
 
     def test_list_project_experiments(self):
         """Test listing experiments for test project using list_experiments with project filter (first page only)."""
-        experiments = list_experiments(project_name=TEST_PROJECT_NAME, page=1, page_size=5)
+        result = list_experiments(project_name=TEST_PROJECT_NAME, page=1, page_size=5)
         
+        assert isinstance(result, dict)
+        assert result["project"] == TEST_PROJECT_NAME
+        assert "workspace" in result
+        experiments = result["experiments"]
         assert isinstance(experiments, list)
         # Should have at least one experiment in the project
         assert len(experiments) > 0
@@ -151,7 +159,7 @@ class TestE2ETools:
     def test_get_experiment_details(self):
         """Test getting details for a real experiment."""
         # First get a list of experiments
-        experiments = list_experiments(project_name=TEST_PROJECT_NAME)
+        experiments = list_experiments(project_name=TEST_PROJECT_NAME)["experiments"]
         assert len(experiments) > 0
         
         # Get details for the first experiment
@@ -173,8 +181,12 @@ class TestE2ETools:
 
     def test_list_experiments_with_project_filter(self):
         """Test listing experiments with project filter (first page only)."""
-        experiments = list_experiments(project_name=TEST_PROJECT_NAME, page=1, page_size=5)
+        result = list_experiments(project_name=TEST_PROJECT_NAME, page=1, page_size=5)
         
+        assert isinstance(result, dict)
+        assert result["project"] == TEST_PROJECT_NAME
+        assert "workspace" in result
+        experiments = result["experiments"]
         assert isinstance(experiments, list)
         assert len(experiments) > 0
         
