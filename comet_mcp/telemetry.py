@@ -9,6 +9,7 @@ Provides distributed tracing and structured logging with support for:
 
 import json
 import os
+import sys
 import threading
 from typing import Optional, Dict, Any, List
 from datetime import datetime
@@ -43,9 +44,13 @@ _lock = threading.Lock()
 
 
 def _safe_print(message: str) -> None:
-    """Safely print a message, handling closed stdout/stderr."""
+    """Print a diagnostic message to stderr, and ignore a closed stream.
+
+    Use stderr, never stdout: with the stdio transport, stdout carries the MCP
+    protocol messages, and other output there breaks clients.
+    """
     try:
-        print(message)
+        print(message, file=sys.stderr)
     except (ValueError, OSError):
         # stdout/stderr may be closed during shutdown, ignore
         pass
@@ -75,7 +80,7 @@ class FileSpanExporter(SpanExporter):
             with open(self.file_path, "a"):
                 pass
         except Exception as e:
-            print(f"Warning: Failed to create trace file {self.file_path}: {e}")
+            _safe_print(f"Warning: Failed to create trace file {self.file_path}: {e}")
 
     def export(self, spans: List[Span]) -> None:
         """Export spans to file as JSON Lines."""
@@ -90,7 +95,7 @@ class FileSpanExporter(SpanExporter):
                         span_data = self._span_to_dict(span)
                         f.write(json.dumps(span_data) + "\n")
         except Exception as e:
-            print(f"Warning: Failed to write trace to file {self.file_path}: {e}")
+            _safe_print(f"Warning: Failed to write trace to file {self.file_path}: {e}")
 
     def _span_to_dict(self, span: Span) -> Dict[str, Any]:
         """Convert a span to OTLP JSON format."""
@@ -158,7 +163,7 @@ class FileLogExporter:
             with open(self.file_path, "a"):
                 pass
         except Exception as e:
-            print(f"Warning: Failed to create log file {self.file_path}: {e}")
+            _safe_print(f"Warning: Failed to create log file {self.file_path}: {e}")
 
     def export(self, log_records: List[Any]) -> None:
         """Export log records to file as JSON Lines."""
@@ -172,7 +177,7 @@ class FileLogExporter:
                         log_data = self._log_record_to_dict(record)
                         f.write(json.dumps(log_data) + "\n")
         except Exception as e:
-            print(f"Warning: Failed to write log to file {self.file_path}: {e}")
+            _safe_print(f"Warning: Failed to write log to file {self.file_path}: {e}")
 
     def _log_record_to_dict(self, record: Any) -> Dict[str, Any]:
         """Convert a log record to JSON format."""
@@ -265,7 +270,7 @@ def initialize_telemetry() -> None:
                 _tracer_provider.add_span_processor(BatchSpanProcessor(file_exporter))
                 _safe_print(f"OpenTelemetry: Writing traces to {config['traces_file']}")
             except Exception as e:
-                print(f"Warning: Failed to initialize file trace exporter: {e}")
+                _safe_print(f"Warning: Failed to initialize file trace exporter: {e}")
 
         # Add Opik exporter if configured
         if config["opik_endpoint"]:
@@ -280,7 +285,7 @@ def initialize_telemetry() -> None:
                     f"OpenTelemetry: Sending traces to Opik at {config['opik_endpoint']}"
                 )
             except Exception as e:
-                print(f"Warning: Failed to initialize Opik trace exporter: {e}")
+                _safe_print(f"Warning: Failed to initialize Opik trace exporter: {e}")
 
         # Set global tracer provider
         trace.set_tracer_provider(_tracer_provider)
@@ -302,9 +307,9 @@ def initialize_telemetry() -> None:
                         # Create a simple processor for file export
                         # Note: This is a simplified implementation
                         # Full log SDK integration would require more setup
-                        print(f"OpenTelemetry: Writing logs to {config['logs_file']}")
+                        _safe_print(f"OpenTelemetry: Writing logs to {config['logs_file']}")
                     except Exception as e:
-                        print(f"Warning: Failed to initialize file log exporter: {e}")
+                        _safe_print(f"Warning: Failed to initialize file log exporter: {e}")
 
                 # Add Opik log exporter if configured
                 if config["opik_endpoint"]:
@@ -319,15 +324,15 @@ def initialize_telemetry() -> None:
                         _logger_provider.add_log_record_processor(
                             BatchLogRecordProcessor(opik_log_exporter)
                         )
-                        print(
+                        _safe_print(
                             f"OpenTelemetry: Sending logs to Opik at {config['opik_endpoint']}"
                         )
                     except Exception as e:
-                        print(f"Warning: Failed to initialize Opik log exporter: {e}")
+                        _safe_print(f"Warning: Failed to initialize Opik log exporter: {e}")
 
                 set_logger_provider(_logger_provider)
             except Exception as e:
-                print(f"Warning: Failed to initialize logging: {e}")
+                _safe_print(f"Warning: Failed to initialize logging: {e}")
 
         _initialized = True
         _safe_print("OpenTelemetry initialized successfully")

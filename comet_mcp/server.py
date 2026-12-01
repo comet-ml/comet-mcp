@@ -33,6 +33,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 import uvicorn
 
+def _log(message: str) -> None:
+    """Print a diagnostic message to stderr.
+
+    Use stderr, never stdout: with the stdio transport, stdout carries the MCP
+    protocol messages, and other output there breaks clients.
+    """
+    print(message, file=sys.stderr)
+
+
 # Global variable to track server state for clean shutdown
 _server_task = None
 
@@ -280,7 +289,7 @@ async def sse_endpoint():
         # Add client to the set
         client_id = id(asyncio.current_task())
         _sse_clients.add(client_id)
-        print(f"🔌 SSE client connected: {client_id}")
+        _log(f"🔌 SSE client connected: {client_id}")
 
         try:
             while True:
@@ -292,7 +301,7 @@ async def sse_endpoint():
                     # Send keepalive
                     yield f"data: {json.dumps({'type': 'keepalive'})}\n\n"
         except asyncio.CancelledError:
-            print(f"🔌 SSE client disconnected: {client_id}")
+            _log(f"🔌 SSE client disconnected: {client_id}")
         finally:
             _sse_clients.discard(client_id)
 
@@ -313,7 +322,7 @@ async def message_endpoint(request: Request):
     """HTTP POST endpoint for client-to-server communication."""
     try:
         data = await request.json()
-        print(f"📨 Received message: {data}")
+        _log(f"📨 Received message: {data}")
 
         # Process the message through the MCP server
         # This is a simplified implementation - in a real scenario,
@@ -325,7 +334,7 @@ async def message_endpoint(request: Request):
 
         return {"status": "success", "message": "Message processed"}
     except Exception as e:
-        print(f"❌ Error processing message: {e}")
+        _log(f"❌ Error processing message: {e}")
         return {"status": "error", "message": str(e)}
 
 
@@ -337,10 +346,10 @@ async def health_check():
 
 async def start_sse_server(host: str, port: int):
     """Start the SSE server."""
-    print(f"🚀 Starting SSE server on {host}:{port}")
-    print(f"📡 SSE endpoint: http://{host}:{port}/sse")
-    print(f"📨 Messages endpoint: http://{host}:{port}/messages")
-    print(f"🏥 Health check: http://{host}:{port}/health")
+    _log(f"🚀 Starting SSE server on {host}:{port}")
+    _log(f"📡 SSE endpoint: http://{host}:{port}/sse")
+    _log(f"📨 Messages endpoint: http://{host}:{port}/messages")
+    _log(f"🏥 Health check: http://{host}:{port}/health")
 
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
     server_instance = uvicorn.Server(config)
@@ -349,7 +358,7 @@ async def start_sse_server(host: str, port: int):
 
 def signal_handler(signum, frame):
     """Handle shutdown signals gracefully."""
-    print("\n🛑 Received shutdown signal, cleaning up...")
+    _log("\n🛑 Received shutdown signal, cleaning up...")
     if _server_task and not _server_task.done():
         _server_task.cancel()
     # Force immediate exit to avoid waiting for stdin
@@ -376,8 +385,8 @@ async def main():
             "server.port", args.port if args.transport == "sse" else 0
         )
 
-        print("🚀 Comet MCP Server Starting...")
-        print(f"🚌 Transport: {args.transport}")
+        _log("🚀 Comet MCP Server Starting...")
+        _log(f"🚌 Transport: {args.transport}")
 
         # Set up signal handlers for clean shutdown
         signal.signal(signal.SIGINT, signal_handler)
@@ -388,18 +397,18 @@ async def main():
             try:
                 initialize_session()
                 session_span.set_attribute("session.initialized", True)
-                print("✓ Comet ML session initialized")
+                _log("✓ Comet ML session initialized")
             except Exception as e:
                 session_span.record_exception(e)
                 session_span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
                 session_span.set_attribute("session.initialized", False)
-                print(f"⚠️  Comet ML session initialization failed: {e}")
-                print("   Tools requiring comet_ml.API() will not be available")
+                _log(f"⚠️  Comet ML session initialization failed: {e}")
+                _log("   Tools requiring comet_ml.API() will not be available")
 
         tools = registry.get_tools()
         startup_span.set_attribute("server.tool_count", len(tools))
         startup_span.set_attribute("server.tool_names", [tool.name for tool in tools])
-        print(f"🔧 Available Comet ML tools: {[tool.name for tool in tools]}")
+        _log(f"🔧 Available Comet ML tools: {[tool.name for tool in tools]}")
 
         try:
             with tracer.start_as_current_span("server.run") as run_span:
@@ -426,20 +435,20 @@ async def main():
                             f"Unknown transport: {args.transport}",
                         )
                     )
-                    print(f"❌ Unknown transport: {args.transport}")
+                    _log(f"❌ Unknown transport: {args.transport}")
                     sys.exit(1)
         except asyncio.CancelledError:
-            print("🛑 Server shutdown completed")
+            _log("🛑 Server shutdown completed")
             # Force immediate exit to avoid waiting for stdin
             os._exit(0)
         except KeyboardInterrupt:
-            print("\n🛑 Received keyboard interrupt, shutting down...")
+            _log("\n🛑 Received keyboard interrupt, shutting down...")
             # Force immediate exit to avoid waiting for stdin
             os._exit(0)
         except Exception as e:
             startup_span.record_exception(e)
             startup_span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
-            print(f"❌ Server error: {e}")
+            _log(f"❌ Server error: {e}")
             raise
         finally:
             # Shutdown telemetry

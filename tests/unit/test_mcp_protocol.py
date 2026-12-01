@@ -10,6 +10,10 @@ snake_case fields with camelCase aliases on mcp 2.x (``is_error``), so the
 tests compare ``model_dump(by_alias=True)``, which is the same on both.
 """
 
+import json
+import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 
 import pytest
@@ -107,6 +111,43 @@ async def test_list_and_read_resource(resource_manager):
     assert read["contents"][0]["uri"] == uri
     assert read["contents"][0]["text"] == "a,b\n1,2\n"
     assert read["contents"][0]["mimeType"] == "text/csv"
+
+
+def test_stdio_server_writes_only_protocol_messages_to_stdout(tmp_path):
+    """With the stdio transport, stdout carries the MCP messages and nothing else."""
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    env = {
+        **os.environ,
+        "COMET_API_KEY": os.environ.get("COMET_API_KEY", "placeholder-key"),
+        # Flush every write, so that output cannot hide in a buffer.
+        "PYTHONUNBUFFERED": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "comet_mcp.server", "--transport", "stdio"],
+        input=json.dumps(initialize) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    assert lines, f"no response on stdout; stderr:\n{result.stderr}"
+    for line in lines:
+        message = json.loads(line)
+        assert message["jsonrpc"] == "2.0"
+    assert any(json.loads(line).get("id") == 1 for line in lines)
+    assert "Comet MCP Server Starting" in result.stderr
 
 
 async def test_server_advertises_tools_and_resources():
