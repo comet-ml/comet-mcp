@@ -242,6 +242,48 @@ def _v2_request_handler(handler: _Handler) -> Callable[[Any, Any], Awaitable[Any
     return run
 
 
+# Sent to the client in the initialize result. Clients that support server
+# instructions (e.g. Claude Desktop, Claude Code) give them to the model, so
+# keep them about using these tools well with any client, not about one app.
+SERVER_INSTRUCTIONS = """\
+These tools read Comet ML experiment tracking data: workspaces, projects,
+experiments, metrics, parameters, assets and views.
+
+Finding things:
+- Never guess metric, parameter or experiment names. Look them up:
+  get_project_logged_item_names lists a project's metric and parameter names.
+- Pass workspace and project explicitly when you know them. If the workspace
+  is unknown, use get_default_workspace; to check a project name, use
+  validate_project rather than listing every project.
+- To find experiments by a metric, parameter or tag value, use
+  query_experiments or find_tagged_experiments instead of reading experiments
+  one by one.
+
+Reading metrics:
+- "Best" depends on the metric's direction: the minimum for loss-, error- or
+  perplexity-like names, the maximum for accuracy-, F1- or AUC-like names. Say
+  which one you used.
+- "Final" means the last logged value, not the best one.
+  get_experiment_summary gives final_metrics, min_metrics and max_metrics.
+- A metric missing from some experiments is information, not zero: say which
+  experiments lack it.
+- Prefer summaries (get_experiment_summary) to full series
+  (get_experiment_metric_data), which can be large; fetch series only to
+  describe a curve's shape.
+
+Answering:
+- When you cite an experiment, give its name and link it with the URL from
+  get_experiment_details.
+- For more than about 8 experiments, summarize in a table instead of listing
+  each one.
+
+Changes:
+- create_javascript_panel and update_javascript_panel change a project's
+  views. Describe exactly what you will create or change and get the user's
+  agreement before calling them.
+"""
+
+
 def _create_server() -> Server:
     """Create the MCP server and register the handlers for the installed mcp."""
     version = _version()
@@ -251,6 +293,7 @@ def _create_server() -> Server:
         return Server(
             "comet-mcp",
             version=version,
+            instructions=SERVER_INSTRUCTIONS,
             on_list_tools=_v2_request_handler(list_tools),
             on_call_tool=_v2_request_handler(call_tool),
             on_list_resources=_v2_request_handler(list_resources),
@@ -262,7 +305,9 @@ def _create_server() -> Server:
     # versions run the same handler code: a 1.x request handler takes the
     # request and returns a ServerResult. The server advertises its
     # capabilities from the keys of this table.
-    v1_server = Server("comet-mcp", version=version)
+    v1_server = Server(
+        "comet-mcp", version=version, instructions=SERVER_INSTRUCTIONS
+    )
     v1_server.request_handlers.update(
         {
             types.ListToolsRequest: _v1_request_handler(list_tools),

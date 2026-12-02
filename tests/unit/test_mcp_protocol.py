@@ -20,7 +20,7 @@ import pytest
 
 import comet_mcp.resources as resources_module
 from comet_mcp.resources import ResourceManager
-from comet_mcp.server import MCP_V1, server
+from comet_mcp.server import MCP_V1, SERVER_INSTRUCTIONS, server
 from comet_mcp.utils import registry
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -233,3 +233,24 @@ async def test_server_advertises_tools_and_resources():
 
     assert capabilities["tools"] is not None
     assert capabilities["resources"] is not None
+
+
+def test_server_sends_instructions():
+    options = server.create_initialization_options()
+
+    assert options.instructions == SERVER_INSTRUCTIONS
+
+
+def test_server_instructions_name_only_registered_tools():
+    """Every tool the instructions mention exists, so they can't drift."""
+    import re
+
+    words = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", SERVER_INSTRUCTIONS))
+    mentioned = {
+        word
+        for word in words
+        if word not in {"final_metrics", "min_metrics", "max_metrics"}
+    }
+
+    assert mentioned, "expected the instructions to name some tools"
+    assert mentioned <= set(registry._tools), mentioned - set(registry._tools)
