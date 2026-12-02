@@ -16,6 +16,11 @@ import sys
 from typing import Any, Awaitable, Callable, Optional
 
 import jsonschema
+import uvicorn
+
+# SSE transport imports
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -23,15 +28,11 @@ from opentelemetry import trace
 
 # Import our tools module and registry
 from . import tool_loader  # This ensures tools are registered
-from .utils import registry
-from .session import initialize_session
 from .resources import get_resource_manager
-from .telemetry import initialize_telemetry, shutdown_telemetry, get_tracer
+from .session import initialize_session
+from .telemetry import get_tracer, initialize_telemetry, shutdown_telemetry
+from .utils import registry
 
-# SSE transport imports
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
-import uvicorn
 
 def _log(message: str) -> None:
     """Print a diagnostic message to stderr.
@@ -306,9 +307,7 @@ def _create_server() -> Server:
     # versions run the same handler code: a 1.x request handler takes the
     # request and returns a ServerResult. The server advertises its
     # capabilities from the keys of this table.
-    v1_server = Server(
-        "comet-mcp", version=version, instructions=SERVER_INSTRUCTIONS
-    )
+    v1_server = Server("comet-mcp", version=version, instructions=SERVER_INSTRUCTIONS)
     v1_server.request_handlers.update(
         {
             types.ListToolsRequest: _v1_request_handler(list_tools),
