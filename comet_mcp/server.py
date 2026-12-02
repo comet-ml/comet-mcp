@@ -245,42 +245,43 @@ def _v2_request_handler(handler: _Handler) -> Callable[[Any, Any], Awaitable[Any
 # Sent to the client in the initialize result. Clients that support server
 # instructions (e.g. Claude Desktop, Claude Code) give them to the model, so
 # keep them about using these tools well with any client, not about one app.
+# They hold what an agent needs to read these tools' results correctly; task
+# guidance lives in the skills of github.com/comet-ml/comet-python-sdk, which
+# they point to, so keep the two consistent and don't copy the skills here.
 SERVER_INSTRUCTIONS = """\
-These tools read Comet ML experiment tracking data: workspaces, projects,
-experiments, metrics, parameters, assets and views.
+These tools read Comet ML experiment tracking data (workspaces, projects,
+experiments, metrics, parameters, assets and views) and can create or edit
+JavaScript panels in a project's views.
 
 Finding things:
 - Never guess metric, parameter or experiment names. Look them up:
   get_project_logged_item_names lists a project's metric and parameter names.
-- Pass workspace and project explicitly when you know them. If the workspace
-  is unknown, use get_default_workspace; to check a project name, use
-  validate_project rather than listing every project.
+- Pass workspace and project explicitly. Without them, tools use the default
+  workspace and the project "general". If the workspace is unknown, use
+  get_default_workspace; to check a project name, use validate_project.
 - To find experiments by a metric, parameter or tag value, use
   query_experiments or find_tagged_experiments instead of reading experiments
   one by one.
 
-Reading metrics:
+Reading results:
 - "Best" depends on the metric's direction: the minimum for loss-, error- or
   perplexity-like names, the maximum for accuracy-, F1- or AUC-like names. Say
   which one you used.
 - "Final" means the last logged value, not the best one.
   get_experiment_summary gives final_metrics, min_metrics and max_metrics.
-- A metric missing from some experiments is information, not zero: say which
-  experiments lack it.
+- A metric missing from some experiments is information, not zero.
 - Prefer summaries (get_experiment_summary) to full series
-  (get_experiment_metric_data), which can be large; fetch series only to
-  describe a curve's shape.
-
-Answering:
-- When you cite an experiment, give its name and link it with the URL from
-  get_experiment_details.
-- For more than about 8 experiments, summarize in a table instead of listing
-  each one.
+  (get_experiment_metric_data), which can be large.
+- get_experiment_details gives an experiment's name and URL, for citing it.
 
 Changes:
 - create_javascript_panel and update_javascript_panel change a project's
   views. Describe exactly what you will create or change and get the user's
   agreement before calling them.
+
+More guidance, such as workflows for comparing runs, the comet_ml SDK for
+questions these tools can't answer, and building views, is in the Comet agent
+skills: https://github.com/comet-ml/comet-python-sdk/tree/main/skills
 """
 
 

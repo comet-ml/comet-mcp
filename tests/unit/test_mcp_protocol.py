@@ -249,7 +249,7 @@ def test_server_instructions_name_only_registered_tools():
     mentioned = {
         word
         for word in words
-        if word not in {"final_metrics", "min_metrics", "max_metrics"}
+        if word not in {"final_metrics", "min_metrics", "max_metrics", "comet_ml"}
     }
 
     assert mentioned, "expected the instructions to name some tools"
