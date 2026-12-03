@@ -263,6 +263,8 @@ Finding things:
 - To find experiments by a metric, parameter or tag value, use
   query_experiments or find_tagged_experiments instead of reading experiments
   one by one.
+- For the best, worst or top N experiments by a metric, or to compare many
+  experiments, use rank_experiments: it ranks a whole project in one call.
 
 Reading results:
 - "Best" depends on the metric's direction: the minimum for loss-, error- or
