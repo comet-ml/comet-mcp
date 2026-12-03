@@ -16,6 +16,11 @@ import sys
 from typing import Any, Awaitable, Callable, Optional
 
 import jsonschema
+import uvicorn
+
+# SSE transport imports
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -23,15 +28,11 @@ from opentelemetry import trace
 
 # Import our tools module and registry
 from . import tool_loader  # This ensures tools are registered
-from .utils import registry
-from .session import initialize_session
 from .resources import get_resource_manager
-from .telemetry import initialize_telemetry, shutdown_telemetry, get_tracer
+from .session import initialize_session
+from .telemetry import get_tracer, initialize_telemetry, shutdown_telemetry
+from .utils import registry
 
-# SSE transport imports
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
-import uvicorn
 
 def _log(message: str) -> None:
     """Print a diagnostic message to stderr.
@@ -242,6 +243,49 @@ def _v2_request_handler(handler: _Handler) -> Callable[[Any, Any], Awaitable[Any
     return run
 
 
+# Sent to the client in the initialize result. Clients that support server
+# instructions (e.g. Claude Desktop, Claude Code) give them to the model, so
+# keep them about using these tools well with any client, not about one app.
+# They hold what an agent needs to read these tools' results correctly; task
+# guidance lives in the skills of github.com/comet-ml/comet-python-sdk, which
+# they point to, so keep the two consistent and don't copy the skills here.
+SERVER_INSTRUCTIONS = """\
+These tools read Comet ML experiment tracking data (workspaces, projects,
+experiments, metrics, parameters, assets and views) and can create or edit
+JavaScript panels in a project's views.
+
+Finding things:
+- Never guess metric, parameter or experiment names. Look them up:
+  get_project_logged_item_names lists a project's metric and parameter names.
+- Pass workspace and project explicitly. Without them, tools use the default
+  workspace and the project "general". If the workspace is unknown, use
+  get_default_workspace; to check a project name, use validate_project.
+- To find experiments by a metric, parameter or tag value, use
+  query_experiments or find_tagged_experiments instead of reading experiments
+  one by one.
+
+Reading results:
+- "Best" depends on the metric's direction: the minimum for loss-, error- or
+  perplexity-like names, the maximum for accuracy-, F1- or AUC-like names. Say
+  which one you used.
+- "Final" means the last logged value, not the best one.
+  get_experiment_summary gives final_metrics, min_metrics and max_metrics.
+- A metric missing from some experiments is information, not zero.
+- Prefer summaries (get_experiment_summary) to full series
+  (get_experiment_metric_data), which can be large.
+- get_experiment_details gives an experiment's name and URL, for citing it.
+
+Changes:
+- create_javascript_panel and update_javascript_panel change a project's
+  views. Describe exactly what you will create or change and get the user's
+  agreement before calling them.
+
+More guidance, such as workflows for comparing runs, the comet_ml SDK for
+questions these tools can't answer, and building views, is in the Comet agent
+skills: https://github.com/comet-ml/comet-python-sdk/tree/main/skills
+"""
+
+
 def _create_server() -> Server:
     """Create the MCP server and register the handlers for the installed mcp."""
     version = _version()
@@ -251,6 +295,7 @@ def _create_server() -> Server:
         return Server(
             "comet-mcp",
             version=version,
+            instructions=SERVER_INSTRUCTIONS,
             on_list_tools=_v2_request_handler(list_tools),
             on_call_tool=_v2_request_handler(call_tool),
             on_list_resources=_v2_request_handler(list_resources),
@@ -262,7 +307,7 @@ def _create_server() -> Server:
     # versions run the same handler code: a 1.x request handler takes the
     # request and returns a ServerResult. The server advertises its
     # capabilities from the keys of this table.
-    v1_server = Server("comet-mcp", version=version)
+    v1_server = Server("comet-mcp", version=version, instructions=SERVER_INSTRUCTIONS)
     v1_server.request_handlers.update(
         {
             types.ListToolsRequest: _v1_request_handler(list_tools),
