@@ -27,8 +27,12 @@ class SessionContext:
         tracer = get_tracer("comet-mcp.session")
         with tracer.start_as_current_span("session.initialize") as span:
             try:
-                # Get API key from parameter or environment
-                self._api = API()
+                # Get API key from parameter or environment.
+                # cache=False: the comet_ml cache never expires, so in this
+                # long-running server it would keep returning the first
+                # metrics fetched for a running experiment. Tool results are
+                # cached with a TTL in cache.py instead.
+                self._api = API(cache=False)
                 self._initialized = True
                 span.set_attribute("session.initialized", True)
 
