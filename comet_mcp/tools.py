@@ -4,7 +4,7 @@ Comet ML tools for MCP server.
 These tools require access to comet_ml.API() singleton.
 """
 
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import sys
 import csv
@@ -17,7 +17,7 @@ from comet_mcp.utils import format_datetime, supports_paged_queries
 from comet_mcp.session import get_comet_api, get_session_context
 from comet_mcp.cache import cached
 from comet_mcp.resources import get_resource_manager
-from comet_ml.query import Tag
+from comet_ml.query import QueryExpression, Tag
 from comet_mcp.telemetry import get_tracer
 from opentelemetry import trace
 
@@ -1020,7 +1020,7 @@ def find_tagged_experiments(
             return valid
 
         query = Tag(tag)
-        experiments = api.query(target_workspace, project_name, query)
+        experiments = _search_experiments(api, target_workspace, project_name, query)
         if experiments:
             return [experiment.id for experiment in experiments]
         else:
@@ -1064,48 +1064,119 @@ def query_experiments(
         if project_name is None:
             project_name = "general"
 
-        query = None
         valid = validate_project(project_name, target_workspace)
-        if valid["error"] is None:
-            results = get_project_logged_item_names(target_workspace, project_name)
-            if isinstance(results, list):
-                if ":" in name:
-                    query_type, name = name.split(":", 1)
-                    selected = [
-                        qv
-                        for qv in api.get_query_variables(
-                            target_workspace, project_name
-                        )
-                        if hasattr(qv, "name")
-                        and qv.name == name
-                        and qv.__class__.__name__.lower() == query_type.lower()
-                    ]
-                else:
-                    selected = [
-                        qv
-                        for qv in api.get_query_variables(
-                            target_workspace, project_name
-                        )
-                        if hasattr(qv, "name") and qv.name == name
-                    ]
-
-                if len(selected) == 0:
-                    return f"No experiments matching this query were found in workspace '{target_workspace}' and project '{project_name}'."
-                elif len(selected) == 1:
-                    query = _create_query(selected[0], comparison, value)
-                else:
-                    query_types = [qv.__class__.__name__ for qv in selected]
-                    return f"The name '{name}' is associated with multiple logged types ({query_types}); please specify which one you want by using 'TYPE:{name}'"
-            else:
-                return f"The name '{name}' was not found in workspace '{target_workspace}' and project '{project_name}'."
-        else:
+        if valid["error"] is not None:
             return valid
 
-        experiments = api.query(target_workspace, project_name, query)
+        results = get_project_logged_item_names(target_workspace, project_name)
+        if not isinstance(results, list):
+            return f"The name '{name}' was not found in workspace '{target_workspace}' and project '{project_name}'."
+
+        query_variable, error = _resolve_query_variable(
+            api, target_workspace, project_name, name
+        )
+        if error is not None:
+            return error
+
+        query = _create_query(query_variable, comparison, value)
+        experiments = _search_experiments(api, target_workspace, project_name, query)
         if experiments:
             return [experiment.id for experiment in experiments]
         else:
             return f"No experiments matching this query were found in workspace '{target_workspace}' and project '{project_name}'."
+
+
+SEARCH_PAGE_SIZE = 100
+
+
+def _query_uses_or(query: Any) -> bool:
+    """Return True if a comet_ml QueryExpression contains an OR anywhere.
+
+    comet_ml rewrites NOT with De Morgan's laws, so ~(A & B) is an OR too.
+    """
+    if not isinstance(query, QueryExpression):
+        return False
+    if query.op == "|":
+        return True
+    return _query_uses_or(query.lhs) or _query_uses_or(query.rhs)
+
+
+def _search_experiments(
+    api: Any,
+    workspace: str,
+    project_name: str,
+    query: Any,
+    max_results: Optional[int] = None,
+) -> List[Any]:
+    """Return all experiments in a project that match a comet_ml query.
+
+    Uses API.search() when the SDK and backend support it. search() returns
+    one page at a time, so this reads pages until one comes back short (or
+    max_results is reached). Without search(), falls back to API.query(),
+    which does not support OR: it returns no experiments instead of raising,
+    so raise here rather than give a wrong, empty answer.
+    """
+    if not SUPPORTS_PAGED_QUERIES:
+        if _query_uses_or(query):
+            raise ValueError(
+                "OR queries need API.search(), which requires comet_ml 3.54.0 "
+                "or later and a Comet backend that supports experiment search."
+            )
+        experiments = list(api.query(workspace, project_name, query) or [])
+        return experiments[:max_results] if max_results else experiments
+
+    experiments: List[Any] = []
+    page = 1
+    while True:
+        batch = api.search(
+            workspace, project_name, query, page=page, page_size=SEARCH_PAGE_SIZE
+        )
+        experiments.extend(batch or [])
+        if max_results and len(experiments) >= max_results:
+            return experiments[:max_results]
+        if not batch or len(batch) < SEARCH_PAGE_SIZE:
+            return experiments
+        page += 1
+
+
+def _resolve_query_variable(
+    api: Any, workspace: str, project_name: str, name: str
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Find the query variable for a logged item name.
+
+    name may be "TYPE:name" (e.g. "Parameter:lr") to pick one type when the
+    same name is logged as more than one type.
+
+    Returns (query_variable, None) on success, or (None, error_message).
+    """
+    if ":" in name:
+        query_type, name = name.split(":", 1)
+        selected = [
+            qv
+            for qv in api.get_query_variables(workspace, project_name)
+            if hasattr(qv, "name")
+            and qv.name == name
+            and qv.__class__.__name__.lower() == query_type.lower()
+        ]
+    else:
+        selected = [
+            qv
+            for qv in api.get_query_variables(workspace, project_name)
+            if hasattr(qv, "name") and qv.name == name
+        ]
+
+    if len(selected) == 0:
+        return (
+            None,
+            f"No experiments matching this query were found in workspace '{workspace}' and project '{project_name}'.",
+        )
+    if len(selected) > 1:
+        query_types = [qv.__class__.__name__ for qv in selected]
+        return (
+            None,
+            f"The name '{name}' is associated with multiple logged types ({query_types}); please specify which one you want by using 'TYPE:{name}'",
+        )
+    return selected[0], None
 
 
 # Name parts of metrics where a lower value is better. A part matches when it
