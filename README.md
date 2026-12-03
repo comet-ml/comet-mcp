@@ -59,6 +59,7 @@ export COMET_WORKSPACE=your_workspace_name
 - **`get_experiment_code(experiment_id)`** - Retrieve source code from experiments
 - **`get_experiment_output(experiment_id)`** - Get raw training logs (stdout/stderr) from experiments
 - **`get_experiment_metric_data(experiment_ids, metric_names, x_axis)`** - Get metric data for multiple experiments
+- **`rank_experiments(project_name, metric_names, ...)`** - Rank all of a project's experiments by a metric in one call, with each top experiment's last/min/max values, parameters and link
 - **`get_default_workspace()`** - Get the default workspace name for the current user
 - **`list_projects(workspace)`** - List all projects in a workspace
 - **`list_project_experiments(project_name, workspace)`** - List experiments within a specific project

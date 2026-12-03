@@ -10,6 +10,8 @@ import sys
 import csv
 import io
 import json
+import math
+import re
 from functools import wraps
 from comet_mcp.utils import format_datetime, supports_paged_queries
 from comet_mcp.session import get_comet_api, get_session_context
@@ -18,7 +20,6 @@ from comet_mcp.resources import get_resource_manager
 from comet_ml.query import QueryExpression, Tag
 from comet_mcp.telemetry import get_tracer
 from opentelemetry import trace
-
 
 SUPPORTS_PAGED_QUERIES = supports_paged_queries()
 
@@ -1178,6 +1179,167 @@ def _resolve_query_variable(
     return selected[0], None
 
 
+# Name parts of metrics where a lower value is better. A part matches when it
+# contains one of _LOWER_IS_BETTER_WORDS (e.g. "val_loss", "error_rate") or
+# equals one of _LOWER_IS_BETTER_PARTS (e.g. "val_mse", but not "power").
+_LOWER_IS_BETTER_WORDS = ("loss", "error", "perplexity", "distance")
+_LOWER_IS_BETTER_PARTS = {"err", "mse", "mae", "rmse", "nll", "wer", "cer", "ppl"}
+
+# How many experiments to ask get_metrics_for_chart about at once.
+_RANK_CHUNK_SIZE = 100
+_RANK_MAX_LIMIT = 50
+
+
+def _lower_is_better(metric_name: str) -> bool:
+    """Guess whether lower values of a metric are better from its name."""
+    parts = [part for part in re.split(r"[^a-z0-9]+", metric_name.lower()) if part]
+    return any(
+        part in _LOWER_IS_BETTER_PARTS
+        or any(word in part for word in _LOWER_IS_BETTER_WORDS)
+        for part in parts
+    )
+
+
+def _number(value: Any) -> Optional[float]:
+    """Return a metric value as a finite float, or None if it isn't one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+@_instrument_tool
+@cached(ttl_seconds=60)
+def rank_experiments(
+    project_name: str,
+    metric_names: List[str],
+    workspace: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    direction: Optional[str] = "auto",
+    parameter_names: Optional[List[str]] = None,
+    experiment_ids: Optional[List[str]] = None,
+    limit: Optional[int] = 10,
+) -> Dict[str, Any]:
+    """
+    Rank all of a project's experiments by a metric in one call, and return
+    the top ones with their metric values and parameters. Fast even for
+    hundreds of experiments.
+
+    Use this first for questions across many experiments: the best or worst
+    runs, the top N, comparing runs by a metric, or which parameter values go
+    with good results. Use the per-experiment tools only for details about a
+    few of them. Look up the exact metric and parameter names first with
+    get_project_logged_item_names.
+
+    Args:
+        project_name: The project whose experiments to rank
+        metric_names: Metric names to return for each experiment
+        workspace: Workspace name (optional, will lookup the default workspace if not provided)
+        sort_by: The metric to rank by (optional, default is the first of metric_names)
+        direction: "max" (higher is better), "min" (lower is better), or "auto"
+            (the default: "min" for loss-, error- or perplexity-like names, else "max")
+        parameter_names: Parameter names to return for each experiment (optional)
+        experiment_ids: Rank only these experiments of the project (optional, default is all)
+        limit: How many of the top experiments to return (default 10, at most 50)
+
+    Returns:
+        Dictionary containing:
+        - workspace: The workspace of the project
+        - project: The project that was ranked
+        - sort_by: The metric the experiments were ranked by
+        - direction: "min" or "max", the value of sort_by each experiment was ranked by
+        - experiments_considered: How many experiments were looked at
+        - experiments_with_metric: How many of them logged sort_by; the others are
+          left out of the ranking, not counted as zero
+        - experiments: The top experiments, best first, each with:
+            - rank: 1 for the best
+            - id: Unique experiment identifier
+            - name: Human-readable experiment name
+            - url: Link to the experiment in Comet
+            - metrics: For each of metric_names (and sort_by) the experiment logged,
+              a dictionary of last (the final value), min, max and points (how many
+              values)
+            - parameters: The requested parameters' values (missing if not logged)
+    """
+    if not metric_names:
+        raise ValueError("metric_names must name at least one metric.")
+    sort_by = sort_by or metric_names[0]
+    direction = (direction or "auto").lower()
+    if direction not in ("auto", "min", "max"):
+        raise ValueError('direction must be "auto", "min" or "max".')
+    if direction == "auto":
+        direction = "min" if _lower_is_better(sort_by) else "max"
+    limit = max(1, min(limit or 10, _RANK_MAX_LIMIT))
+    metrics_to_get = list(metric_names)
+    if sort_by not in metrics_to_get:
+        metrics_to_get.append(sort_by)
+
+    with get_comet_api() as api:
+        target_workspace = workspace or get_default_workspace()
+        project_experiments = (
+            api._get_project_experiments(target_workspace, project_name) or {}
+        )
+        names = {
+            key: metadata.get("experimentName")
+            for key, metadata in project_experiments.items()
+        }
+        keys = list(experiment_ids) if experiment_ids else list(names)
+
+        rows = []
+        for start in range(0, len(keys), _RANK_CHUNK_SIZE):
+            chunk = keys[start : start + _RANK_CHUNK_SIZE]
+            results = (
+                api.get_metrics_for_chart(
+                    chunk, metrics_to_get, parameter_names or None, full=True
+                )
+                or {}
+            )
+            for key, result in results.items():
+                metrics: Dict[str, Dict[str, Any]] = {}
+                for series in result.get("metrics") or []:
+                    values = [
+                        number
+                        for number in map(_number, series.get("values") or [])
+                        if number is not None
+                    ]
+                    if values:
+                        metrics[series.get("metricName")] = {
+                            "last": values[-1],
+                            "min": min(values),
+                            "max": max(values),
+                            "points": len(values),
+                        }
+                rows.append(
+                    {
+                        "id": key,
+                        "name": names.get(key),
+                        "url": f"{api.server_url}/{target_workspace}/{project_name}/{key}",
+                        "metrics": metrics,
+                        "parameters": result.get("params") or {},
+                    }
+                )
+
+    ranked = [row for row in rows if sort_by in row["metrics"]]
+    ranked.sort(
+        key=lambda row: row["metrics"][sort_by][direction],
+        reverse=direction == "max",
+    )
+    top = [{"rank": rank, **row} for rank, row in enumerate(ranked[:limit], start=1)]
+
+    return {
+        "workspace": target_workspace,
+        "project": project_name,
+        "sort_by": sort_by,
+        "direction": direction,
+        "experiments_considered": len(keys),
+        "experiments_with_metric": len(ranked),
+        "experiments": top,
+    }
+
+
 def _create_query(qv, comparison, value):
     # Convert values:
     if isinstance(value, str):
@@ -1528,7 +1690,8 @@ def get_experiment_assets(
         if name_filter:
             filter_lower = name_filter.lower()
             asset_list = [
-                a for a in asset_list
+                a
+                for a in asset_list
                 if filter_lower in (a.get("fileName") or "").lower()
             ]
 
@@ -1585,8 +1748,7 @@ def analyze_experiment_asset(
         asset_list = experiment.get_asset_list(asset_type="all") or []
         filter_lower = name_filter.lower()
         matching = [
-            a for a in asset_list
-            if filter_lower in (a.get("fileName") or "").lower()
+            a for a in asset_list if filter_lower in (a.get("fileName") or "").lower()
         ]
 
         if not matching:
