@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Unit tests for comet_mcp.server module.
-Tests the SSE transport functionality and command-line argument parsing.
+Tests command-line argument parsing and server startup. The HTTP transport's
+behaviour is tested in test_http_transport.py.
 """
 
 import pytest
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch, MagicMock
 from typing import Dict, Any
 
 # Import the server module
-from comet_mcp.server import parse_args, app, start_sse_server
+from comet_mcp.server import create_http_app, parse_args, start_http_server
 
 
 class TestServerArgumentParsing:
@@ -48,6 +49,25 @@ class TestServerArgumentParsing:
             assert args.host == "0.0.0.0"
             assert args.port == 9000
 
+    def test_parse_args_http_defaults(self):
+        """The HTTP transport requires per-request credentials and allows no origins by default."""
+        with patch('sys.argv', ['server.py', '--transport', 'http']):
+            args = parse_args()
+
+            assert args.transport == "http"
+            assert args.auth == "request"
+            assert args.allow_origin == []
+
+    def test_parse_args_http_auth_and_origins(self):
+        """--allow-origin can be repeated."""
+        argv = ['server.py', '--transport', 'http', '--auth', 'server',
+                '--allow-origin', 'null', '--allow-origin', 'https://www.comet.com']
+        with patch('sys.argv', argv):
+            args = parse_args()
+
+            assert args.auth == "server"
+            assert args.allow_origin == ["null", "https://www.comet.com"]
+
     def test_parse_args_stdio_transport(self):
         """Test explicit stdio transport argument."""
         with patch('sys.argv', ['server.py', '--transport', 'stdio']):
@@ -64,181 +84,30 @@ class TestServerArgumentParsing:
                 parse_args()
 
 
-class TestSSEEndpoints:
-    """Test cases for SSE endpoints."""
-
-    def setup_method(self):
-        """Set up test fixtures before each test method."""
-        # Reset any global state if needed
-        pass
-
-    def test_health_endpoint(self):
-        """Test the health check endpoint."""
-        from fastapi.testclient import TestClient
-        
-        client = TestClient(app)
-        response = client.get("/health")
-        
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "healthy"
-        assert data["transport"] == "sse"
-
-    def test_sse_endpoint_registration(self):
-        """Test that SSE endpoint is properly registered."""
-        # Test that the SSE endpoint is registered
-        routes = [route.path for route in app.routes]
-        assert "/sse" in routes
-        
-        # Test that messages endpoint is also registered
-        assert "/messages" in routes
-
-    def test_sse_endpoint_headers(self):
-        """Test SSE endpoint returns correct headers."""
-        # Test that the SSE endpoint is registered and has correct route info
-        routes = [route for route in app.routes if hasattr(route, 'path') and route.path == "/sse"]
-        assert len(routes) > 0, "SSE endpoint should be registered"
-        
-        sse_route = routes[0]
-        assert sse_route.methods == {"GET"}, "SSE endpoint should be GET method"
-
-    def test_sse_endpoint_keepalive(self):
-        """Test SSE endpoint is properly configured for keepalive."""
-        # Test that the SSE endpoint exists and is configured correctly
-        routes = [route for route in app.routes if hasattr(route, 'path') and route.path == "/sse"]
-        assert len(routes) > 0, "SSE endpoint should be registered"
-        
-        # Test that the endpoint function exists
-        sse_route = routes[0]
-        assert hasattr(sse_route, 'endpoint'), "SSE endpoint should have endpoint function"
-
-    def test_messages_endpoint_success(self):
-        """Test messages endpoint with valid JSON."""
-        from fastapi.testclient import TestClient
-        
-        client = TestClient(app)
-        test_data = {"test": "message", "type": "request"}
-        
-        response = client.post("/messages", json=test_data)
-        
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-        assert "Message processed" in data["message"]
-
-    def test_messages_endpoint_invalid_json(self):
-        """Test messages endpoint with invalid JSON."""
-        from fastapi.testclient import TestClient
-        
-        client = TestClient(app)
-        
-        # Send invalid JSON
-        response = client.post("/messages", data="invalid json")
-        
-        # Our endpoint handles invalid JSON gracefully and returns 200 with error message
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "error"
-        assert "message" in data
-
-    def test_messages_endpoint_empty_data(self):
-        """Test messages endpoint with empty data."""
-        from fastapi.testclient import TestClient
-        
-        client = TestClient(app)
-        
-        response = client.post("/messages", json={})
-        
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-
-    def test_messages_endpoint_processing_error(self):
-        """Test messages endpoint error handling."""
-        from fastapi.testclient import TestClient
-        
-        client = TestClient(app)
-        
-        # Test with data that might cause processing errors
-        test_data = {"complex": {"nested": {"data": "value"}}}
-        
-        response = client.post("/messages", json=test_data)
-        
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-
-
-class TestSSECommunication:
-    """Test cases for SSE communication flow."""
-
-    def test_sse_client_connection_tracking(self):
-        """Test that SSE client connections are properly tracked."""
-        # Test that the SSE endpoint is properly configured for connection tracking
-        routes = [route for route in app.routes if hasattr(route, 'path') and route.path == "/sse"]
-        assert len(routes) > 0, "SSE endpoint should be registered"
-        
-        # Test that the endpoint function exists and is callable
-        sse_route = routes[0]
-        assert hasattr(sse_route, 'endpoint'), "SSE endpoint should have endpoint function"
-        assert callable(sse_route.endpoint), "SSE endpoint should be callable"
-
-    def test_message_queue_integration(self):
-        """Test that messages are properly queued and sent via SSE."""
-        from fastapi.testclient import TestClient
-        
-        client = TestClient(app)
-        
-        # Send a message
-        test_data = {"test": "queue_message"}
-        response = client.post("/messages", json=test_data)
-        assert response.status_code == 200
-        
-        # The message should be queued for SSE clients
-        # Note: This is also tricky to test directly due to async nature
-
-
-
 class TestServerStartup:
     """Test cases for server startup functionality."""
 
-    def test_start_sse_server_function_exists(self):
-        """Test that start_sse_server function exists and is callable."""
-        assert callable(start_sse_server)
-
     @patch('comet_mcp.server.uvicorn.Server')
     @patch('comet_mcp.server.uvicorn.Config')
-    async def test_start_sse_server_calls_uvicorn(self, mock_config_class, mock_server_class):
-        """Test that start_sse_server properly configures and starts uvicorn."""
-        # Mock the uvicorn components
-        mock_config = Mock()
+    async def test_start_http_server_calls_uvicorn(self, mock_config_class, mock_server_class):
+        """start_http_server serves the HTTP app with uvicorn."""
         mock_server = Mock()
-        mock_config_class.return_value = mock_config
         mock_server_class.return_value = mock_server
-        
-        # Mock the serve method to avoid actually starting the server
-        mock_server.serve = Mock()
-        mock_server.serve.return_value = asyncio.sleep(0.1)  # Short sleep to simulate startup
-        
-        # Test the function
-        await start_sse_server("localhost", 8000)
-        
-        # Verify uvicorn was configured correctly
+        mock_server.serve = Mock(return_value=asyncio.sleep(0))
+
+        await start_http_server("localhost", 8000, "request", ["null"])
+
         mock_config_class.assert_called_once()
-        mock_server_class.assert_called_once_with(mock_config)
+        _, kwargs = mock_config_class.call_args
+        assert kwargs["host"] == "localhost"
+        assert kwargs["port"] == 8000
+        mock_server_class.assert_called_once_with(mock_config_class.return_value)
         mock_server.serve.assert_called_once()
 
-    def test_fastapi_app_creation(self):
-        """Test that FastAPI app is properly created."""
-        assert app is not None
-        assert hasattr(app, 'get')
-        assert hasattr(app, 'post')
-        
-        # Check that our endpoints are registered
-        routes = [route.path for route in app.routes]
-        assert "/health" in routes
-        assert "/sse" in routes
-        assert "/messages" in routes
+    def test_http_app_routes(self):
+        """The HTTP app serves MCP at /mcp and a health check at /health."""
+        routes = {route.path for route in create_http_app().routes}
+        assert routes == {"/mcp", "/health"}
 
 
 class TestServerIntegration:
@@ -247,22 +116,19 @@ class TestServerIntegration:
     def test_server_imports(self):
         """Test that all required imports are available."""
         from comet_mcp.server import (
+            create_http_app,
             parse_args,
-            app,
-            start_sse_server,
+            start_http_server,
             main,
             main_sync
         )
-        
+
         # Verify all functions are callable
         assert callable(parse_args)
-        assert callable(start_sse_server)
+        assert callable(create_http_app)
+        assert callable(start_http_server)
         assert callable(main)
         assert callable(main_sync)
-        
-        # Verify app is a FastAPI instance
-        from fastapi import FastAPI
-        assert isinstance(app, FastAPI)
 
     def test_server_module_structure(self):
         """Test that the server module has the expected structure."""
@@ -271,8 +137,8 @@ class TestServerIntegration:
         # Check for required attributes
         required_attrs = [
             'parse_args',
-            'app', 
-            'start_sse_server',
+            'create_http_app',
+            'start_http_server',
             'main',
             'main_sync',
             'server'
@@ -312,26 +178,27 @@ class TestServerIntegration:
 
     @patch('comet_mcp.server.initialize_session')
     @patch('comet_mcp.server.registry')
-    def test_main_function_sse_transport(self, mock_registry, mock_init_session):
-        """Test main function with SSE transport."""
+    @pytest.mark.parametrize("transport", ["http", "sse"])
+    def test_main_function_http_transport(self, mock_registry, mock_init_session, transport):
+        """main serves HTTP for --transport http and its old name, sse."""
         from comet_mcp.server import main
-        
-        # Mock the registry
+
         mock_registry.get_tools.return_value = []
-        
-        # Mock start_sse_server
-        with patch('comet_mcp.server.start_sse_server') as mock_sse_server:
-            mock_sse_server.return_value = asyncio.sleep(0.1)  # Short sleep to simulate
-            
-            # Test with SSE transport
+
+        async def serve(*args):
+            return None
+
+        with patch('comet_mcp.server.start_http_server', side_effect=serve) as mock_http:
             with patch('comet_mcp.server.parse_args') as mock_parse:
-                mock_parse.return_value = Mock(transport="sse", host="localhost", port=8000)
-                
-                # This should not raise an exception
-                try:
-                    asyncio.run(main())
-                except SystemExit:
-                    pass  # Expected for SSE transport
+                mock_parse.return_value = Mock(
+                    transport=transport, host="localhost", port=8000,
+                    auth="request", allow_origin=["null"],
+                )
+                asyncio.run(main())
+
+        mock_http.assert_called_once_with("localhost", 8000, "request", ["null"])
+        # With per-request credentials, the server's own key is never used.
+        mock_init_session.assert_not_called()
 
 
 class TestServerCommandLine:
@@ -391,11 +258,11 @@ class TestServerCommandLine:
             except subprocess.TimeoutExpired:
                 process.kill()
 
-    def test_server_sse_transport_startup(self):
-        """Test server startup with SSE transport."""
+    def test_server_http_transport_startup(self):
+        """Test server startup with the HTTP transport."""
         # Start server in background
         process = subprocess.Popen(
-            ['python', '-m', 'comet_mcp.server', '--transport', 'sse', '--port', '8003'],
+            ['python', '-m', 'comet_mcp.server', '--transport', 'http', '--port', '8003'],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True
@@ -414,7 +281,7 @@ class TestServerCommandLine:
                 assert response.status_code == 200
                 data = response.json()
                 assert data['status'] == 'healthy'
-                assert data['transport'] == 'sse'
+                assert data['transport'] == 'http'
             except requests.exceptions.RequestException:
                 # If connection fails, that's also a valid test result
                 pass
