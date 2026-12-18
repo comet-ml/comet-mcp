@@ -1784,7 +1784,8 @@ def analyze_experiment_asset(
 # What panel code can rely on; shared by the JavaScript panel tools' docstrings.
 _JS_PANEL_GUIDE = """
     A JavaScript panel runs in a sandboxed iframe with the Comet JS SDK. Its code
-    defines one class extending Comet.Panel:
+    defines one class extending Comet.Panel. The class must be named MyPanel;
+    a class with any other name is not run and the panel stays blank:
 
         class MyPanel extends Comet.Panel {
           setup() {
