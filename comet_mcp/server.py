@@ -8,28 +8,35 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib.metadata
 import json
 import os
 import signal
 import sys
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
+import anyio.to_thread
 import jsonschema
 import uvicorn
-
-# SSE transport imports
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
 from opentelemetry import trace
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 # Import our tools module and registry
 from . import tool_loader  # This ensures tools are registered
 from .resources import get_resource_manager
-from .session import initialize_session
+from .session import current_request_key_id, initialize_session, request_credentials
 from .telemetry import get_tracer, initialize_telemetry, shutdown_telemetry
 from .utils import registry
 
@@ -52,20 +59,46 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Comet ML MCP Server")
     parser.add_argument(
         "--transport",
-        choices=["stdio", "sse"],
+        choices=["stdio", "http", "sse"],
         default="stdio",
-        help="Transport method to use (default: stdio)",
+        help=(
+            "Transport method to use (default: stdio). http serves MCP over "
+            "streamable HTTP at /mcp; sse is an old name for http."
+        ),
     )
     parser.add_argument(
         "--host",
         default="localhost",
-        help="Host for SSE transport (default: localhost)",
+        help="Host for the HTTP transport (default: localhost)",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=8000,
-        help="Port for SSE transport (default: 8000)",
+        help="Port for the HTTP transport (default: 8000)",
+    )
+    parser.add_argument(
+        "--auth",
+        choices=["request", "server"],
+        default="request",
+        help=(
+            "Comet credentials for the HTTP transport (default: request). "
+            "request: each request must send its own Comet API key or project "
+            "token as 'Authorization: Bearer <key>', for a hosted, multi-user "
+            "server. server: use the server's own COMET_API_KEY; only for a "
+            "single user on localhost."
+        ),
+    )
+    parser.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help=(
+            "Let browser pages from this origin call the HTTP transport (CORS). "
+            "Repeat for more origins. Use 'null' for sandboxed iframes such as "
+            "Comet JavaScript panels, or '*' for any origin."
+        ),
     )
     return parser.parse_args()
 
@@ -119,7 +152,16 @@ async def call_tool(params: types.CallToolRequestParams) -> types.CallToolResult
                 return _tool_error(f"Input validation error: {e.message}")
 
         try:
-            result = registry.call_tool(name, arguments)
+            if current_request_key_id() is None:
+                result = registry.call_tool(name, arguments)
+            else:
+                # A hosted server serves many callers at once. The tools are
+                # blocking functions, so run them in a worker thread to keep
+                # one slow call from holding up the others. The thread gets a
+                # copy of the context, so it keeps this request's credentials.
+                result = await anyio.to_thread.run_sync(
+                    registry.call_tool, name, arguments
+                )
             # The registry marks an unknown tool or a tool that raised with
             # "is_error", so the client sees a failed tool call.
             is_error = any(item.get("is_error") for item in result)
@@ -152,6 +194,11 @@ async def list_resources(params: Optional[Any]) -> types.ListResourcesResult:
     tracer = get_tracer("comet-mcp.server")
     with tracer.start_as_current_span("mcp.list_resources") as span:
         try:
+            if current_request_key_id() is not None:
+                # Generated files are stored together on the server, so on a
+                # hosted server one caller would see another's files.
+                span.set_attribute("resource.count", 0)
+                return types.ListResourcesResult(resources=[])
             resource_manager = get_resource_manager()
             resources_dict = resource_manager.list_resources()
 
@@ -184,6 +231,12 @@ async def read_resource(
         span.set_attribute("resource.uri", uri)
 
         try:
+            if current_request_key_id() is not None:
+                # See list_resources.
+                raise ValueError(
+                    "Resources are not available when the server uses "
+                    "per-request credentials"
+                )
             resource_manager = get_resource_manager()
             file_path = resource_manager.get_file_path(uri)
 
@@ -224,12 +277,49 @@ MCP_V1 = hasattr(Server, "list_tools")
 _Handler = Callable[[Any], Awaitable[Any]]
 
 
+def _bearer_token(http_request: Any) -> Optional[str]:
+    """Return the token of an 'Authorization: Bearer' header, or None."""
+    headers = getattr(http_request, "headers", None)
+    if headers is None:
+        return None
+    scheme, _, token = str(headers.get("authorization", "")).partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        return None
+    return token
+
+
+async def _run_handler(handler: _Handler, params: Any, http_request: Any) -> Any:
+    """Run a handler with the Comet credentials of its HTTP request, if any.
+
+    Over HTTP, a request that sends 'Authorization: Bearer <key>' uses that
+    Comet API key or project token instead of the server's own. Over stdio
+    there is no HTTP request, and the server's credentials are used.
+    """
+    token = _bearer_token(http_request)
+    if token is None:
+        return await handler(params)
+    with request_credentials(token):
+        return await handler(params)
+
+
+def _v1_http_request() -> Any:
+    """Return the HTTP request of the mcp 1.x request being handled, or None."""
+    from mcp.server.lowlevel.server import request_ctx
+
+    try:
+        return request_ctx.get().request
+    except LookupError:
+        return None
+
+
 def _v1_request_handler(handler: _Handler) -> Callable[[Any], Awaitable[Any]]:
     """Adapt a handler to the mcp 1.x request handler contract."""
 
     async def run(request: Any) -> Any:
         params = request.params if request is not None else None
-        return types.ServerResult(await handler(params))
+        result = await _run_handler(handler, params, _v1_http_request())
+        return types.ServerResult(result)
 
     return run
 
@@ -238,7 +328,7 @@ def _v2_request_handler(handler: _Handler) -> Callable[[Any, Any], Awaitable[Any
     """Adapt a handler to the mcp 2.x on_* handler contract."""
 
     async def run(ctx: Any, params: Any) -> Any:
-        return await handler(params)
+        return await _run_handler(handler, params, getattr(ctx, "request", None))
 
     return run
 
@@ -324,83 +414,142 @@ def _create_server() -> Server:
 server = _create_server()
 
 
-# SSE transport implementation
-app = FastAPI(title="Comet ML MCP Server", version="1.0.0")
+# Streamable HTTP transport.
+#
+# The server is stateless: each POST to /mcp is a complete MCP exchange with
+# its own credentials, so any number of server processes can run behind a load
+# balancer, and a client needs nothing but the URL and its key.
 
-# Global variables for SSE communication
-_sse_clients = set()
-_message_queue = asyncio.Queue()
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
-@app.get("/sse")
-async def sse_endpoint():
-    """SSE endpoint for server-to-client communication."""
+class _MCPEndpoint:
+    """ASGI endpoint for /mcp that checks credentials before MCP sees a request."""
 
-    async def event_generator():
-        # Add client to the set
-        client_id = id(asyncio.current_task())
-        _sse_clients.add(client_id)
-        _log(f"🔌 SSE client connected: {client_id}")
+    def __init__(self, session_manager: StreamableHTTPSessionManager, auth: str):
+        self.session_manager = session_manager
+        self.auth = auth
 
-        try:
-            while True:
-                # Wait for messages from the message queue
-                try:
-                    message = await asyncio.wait_for(_message_queue.get(), timeout=1.0)
-                    yield f"data: {json.dumps(message)}\n\n"
-                except asyncio.TimeoutError:
-                    # Send keepalive
-                    yield f"data: {json.dumps({'type': 'keepalive'})}\n\n"
-        except asyncio.CancelledError:
-            _log(f"🔌 SSE client disconnected: {client_id}")
-        finally:
-            _sse_clients.discard(client_id)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.auth == "request" and scope["type"] == "http":
+            request = Request(scope)
+            # CORS preflights carry no credentials; the CORS middleware
+            # answers them before they get here.
+            if _bearer_token(request) is None:
+                response = JSONResponse(
+                    {
+                        "error": "unauthorized",
+                        "message": (
+                            "Send your Comet API key or project token as "
+                            "'Authorization: Bearer <key>'."
+                        ),
+                    },
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="comet-mcp"'},
+                )
+                await response(scope, receive, send)
+                return
+        await self.session_manager.handle_request(scope, receive, send)
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Cache-Control",
-        },
+
+async def _health(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "healthy", "transport": "http"})
+
+
+def create_http_app(
+    auth: str = "request",
+    allowed_origins: Optional[list[str]] = None,
+    host: str = "localhost",
+    port: int = 8000,
+) -> Starlette:
+    """Build the ASGI app that serves the MCP server over streamable HTTP.
+
+    Args:
+        auth: "request" to require each request's own Comet credentials as a
+            bearer token, or "server" to use the server's own credentials.
+        allowed_origins: Origins whose browser pages may call the server
+            (CORS). "null" is the origin of sandboxed iframes, such as Comet
+            JavaScript panels.
+        host, port: Where the server listens; with auth "server", requests
+            must name this host, which blocks DNS rebinding attacks.
+    """
+    origins = list(allowed_origins or [])
+
+    security_settings: Optional[TransportSecuritySettings] = None
+    if auth == "server":
+        # With the server's own credentials, anyone who can reach the server
+        # acts as its user. Accept only requests addressed to this host, so a
+        # web page cannot reach a local server through DNS rebinding, and
+        # only browser origins that were allowed.
+        hosts = {host, *_LOOPBACK_HOSTS}
+        security_settings = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[f"{h}:{port}" for h in hosts]
+            + [f"[{h}]:{port}" for h in hosts if ":" in h],
+            allowed_origins=origins
+            + [f"http://{h}:{port}" for h in hosts if ":" not in h],
+        )
+
+    session_manager = StreamableHTTPSessionManager(
+        app=server,
+        stateless=True,
+        json_response=True,
+        security_settings=security_settings,
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        async with session_manager.run():
+            yield
+
+    middleware = []
+    if origins:
+        middleware.append(
+            Middleware(
+                CORSMiddleware,
+                allow_origins=origins,
+                allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                allow_headers=[
+                    "Authorization",
+                    "Content-Type",
+                    "Accept",
+                    "Last-Event-ID",
+                    "Mcp-Session-Id",
+                    "Mcp-Protocol-Version",
+                ],
+                expose_headers=["Mcp-Session-Id"],
+            )
+        )
+
+    return Starlette(
+        routes=[
+            Route("/mcp", endpoint=_MCPEndpoint(session_manager, auth)),
+            Route("/health", endpoint=_health, methods=["GET"]),
+        ],
+        middleware=middleware,
+        lifespan=lifespan,
     )
 
 
-@app.post("/messages")
-async def message_endpoint(request: Request):
-    """HTTP POST endpoint for client-to-server communication."""
-    try:
-        data = await request.json()
-        _log(f"📨 Received message: {data}")
-
-        # Process the message through the MCP server
-        # This is a simplified implementation - in a real scenario,
-        # you'd need to properly handle MCP protocol messages
-        response = {"status": "received", "data": data}
-
-        # Send response back via SSE
-        await _message_queue.put(response)
-
-        return {"status": "success", "message": "Message processed"}
-    except Exception as e:
-        _log(f"❌ Error processing message: {e}")
-        return {"status": "error", "message": str(e)}
-
-
-@app.get("/health")
-async def health_check():
-    """Health check endpoint."""
-    return {"status": "healthy", "transport": "sse"}
-
-
-async def start_sse_server(host: str, port: int):
-    """Start the SSE server."""
-    _log(f"🚀 Starting SSE server on {host}:{port}")
-    _log(f"📡 SSE endpoint: http://{host}:{port}/sse")
-    _log(f"📨 Messages endpoint: http://{host}:{port}/messages")
+async def start_http_server(
+    host: str,
+    port: int,
+    auth: str = "request",
+    allowed_origins: Optional[list[str]] = None,
+) -> None:
+    """Serve the MCP server over streamable HTTP until stopped."""
+    if auth == "server" and host not in _LOOPBACK_HOSTS:
+        _log(
+            f"⚠️  --auth server on {host}: anyone who can reach this server "
+            "acts as its Comet user. Use --auth request for a shared server."
+        )
+    app = create_http_app(auth, allowed_origins, host, port)
+    _log(f"🚀 Starting HTTP server on {host}:{port}")
+    _log(f"📡 MCP endpoint: http://{host}:{port}/mcp")
     _log(f"🏥 Health check: http://{host}:{port}/health")
+    _log(f"🔑 Credentials: {auth}")
+    if allowed_origins:
+        _log(f"🌐 Allowed origins: {', '.join(allowed_origins)}")
 
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
     server_instance = uvicorn.Server(config)
@@ -429,11 +578,14 @@ async def main():
         args = parse_args()
 
         startup_span.set_attribute("server.transport", args.transport)
+        if args.transport == "sse":
+            _log("ℹ️  --transport sse is an old name for http; use --transport http")
+            args.transport = "http"
         startup_span.set_attribute(
-            "server.host", args.host if args.transport == "sse" else "stdio"
+            "server.host", args.host if args.transport == "http" else "stdio"
         )
         startup_span.set_attribute(
-            "server.port", args.port if args.transport == "sse" else 0
+            "server.port", args.port if args.transport == "http" else 0
         )
 
         _log("🚀 Comet MCP Server Starting...")
@@ -444,17 +596,24 @@ async def main():
         signal.signal(signal.SIGTERM, signal_handler)
 
         # Initialize comet_ml session context
-        with tracer.start_as_current_span("server.session_init") as session_span:
-            try:
-                initialize_session()
-                session_span.set_attribute("session.initialized", True)
-                _log("✓ Comet ML session initialized")
-            except Exception as e:
-                session_span.record_exception(e)
-                session_span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
-                session_span.set_attribute("session.initialized", False)
-                _log(f"⚠️  Comet ML session initialization failed: {e}")
-                _log("   Tools requiring comet_ml.API() will not be available")
+        if args.transport == "http" and args.auth == "request":
+            # Every request brings its own credentials. Don't make a client
+            # from the server's own key, so no caller can act as its user.
+            _log("✓ Comet ML credentials come from each request")
+        else:
+            with tracer.start_as_current_span("server.session_init") as session_span:
+                try:
+                    initialize_session()
+                    session_span.set_attribute("session.initialized", True)
+                    _log("✓ Comet ML session initialized")
+                except Exception as e:
+                    session_span.record_exception(e)
+                    session_span.set_status(
+                        trace.Status(trace.StatusCode.ERROR, str(e))
+                    )
+                    session_span.set_attribute("session.initialized", False)
+                    _log(f"⚠️  Comet ML session initialization failed: {e}")
+                    _log("   Tools requiring comet_ml.API() will not be available")
 
         tools = registry.get_tools()
         startup_span.set_attribute("server.tool_count", len(tools))
@@ -476,9 +635,10 @@ async def main():
                             )
                         )
                         await _server_task
-                elif args.transport == "sse":
-                    # Use SSE transport
-                    await start_sse_server(args.host, args.port)
+                elif args.transport == "http":
+                    await start_http_server(
+                        args.host, args.port, args.auth, args.allow_origin
+                    )
                 else:
                     run_span.set_status(
                         trace.Status(

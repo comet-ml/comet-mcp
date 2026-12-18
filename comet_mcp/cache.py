@@ -48,6 +48,10 @@ class CacheEntry:
         )
 
 
+# The most sessions (one per API key) the cache keeps at once.
+MAX_SESSIONS = 256
+
+
 class SessionCache:
     """Session-aware cache that maintains separate caches per session."""
 
@@ -57,7 +61,13 @@ class SessionCache:
 
     def _get_session_id(self) -> str:
         """Get the current session ID."""
-        from .session import get_session_context
+        from .session import current_request_key_id, get_session_context
+
+        # A request with its own credentials (hosted HTTP server) gets its own
+        # cache, keyed by its key, so callers never see each other's results.
+        request_key_id = current_request_key_id()
+        if request_key_id is not None:
+            return f"key_{request_key_id}"
 
         session_context = get_session_context()
 
@@ -137,6 +147,7 @@ class SessionCache:
             cache_key = self._generate_cache_key(func_name, args, kwargs)
 
             if session_id not in self._caches:
+                self._evict_sessions(keep=MAX_SESSIONS - 1)
                 self._caches[session_id] = {}
                 self._session_metadata[session_id] = {
                     "created_at": datetime.now(),
@@ -148,6 +159,25 @@ class SessionCache:
             self._session_metadata[session_id]["last_accessed"] = datetime.now()
 
             span.set_attribute("cache.session_size", len(self._caches[session_id]))
+
+    def _evict_sessions(self, keep: int) -> None:
+        """Drop the least recently used sessions until at most keep remain.
+
+        A hosted server gets a new session for each caller's key, and project
+        tokens expire and are replaced, so without a bound the cache would
+        keep growing.
+        """
+        if len(self._caches) <= keep:
+            return
+        by_last_access = sorted(
+            self._caches,
+            key=lambda sid: self._session_metadata.get(sid, {}).get(
+                "last_accessed", datetime.min
+            ),
+        )
+        for session_id in by_last_access[: len(self._caches) - keep]:
+            self._caches.pop(session_id, None)
+            self._session_metadata.pop(session_id, None)
 
     def invalidate(
         self, func_name: Optional[str] = None, session_id: Optional[str] = None

@@ -166,23 +166,78 @@ Create a configuration for your AI system. For example:
 }
 ```
 
-`comet-mcp` supports "stdio" and "sse" transport modes.
+`comet-mcp` supports the "stdio" and "http" (streamable HTTP) transports.
+See [Hosting over HTTP](#hosting-over-http) to run it as a shared service.
 
 
 ## 4. Command line options
 
 ```
-usage: comet-mcp [-h] [--transport {stdio,sse}] [--host HOST] [--port PORT]
+usage: comet-mcp [-h] [--transport {stdio,http,sse}] [--host HOST] [--port PORT]
+                 [--auth {request,server}] [--allow-origin ORIGIN]
 
 Comet ML MCP Server
 
 options:
   -h, --help            show this help message and exit
-  --transport {stdio,sse}
-                        Transport method to use (default: stdio)
-  --host HOST           Host for SSE transport (default: localhost)
-  --port PORT           Port for SSE transport (default: 8000)
+  --transport {stdio,http,sse}
+                        Transport method to use (default: stdio). http serves
+                        MCP over streamable HTTP at /mcp; sse is an old name
+                        for http.
+  --host HOST           Host for the HTTP transport (default: localhost)
+  --port PORT           Port for the HTTP transport (default: 8000)
+  --auth {request,server}
+                        Comet credentials for the HTTP transport (default:
+                        request). request: each request must send its own
+                        Comet API key or project token as 'Authorization:
+                        Bearer <key>', for a hosted, multi-user server.
+                        server: use the server's own COMET_API_KEY; only for a
+                        single user on localhost.
+  --allow-origin ORIGIN
+                        Let browser pages from this origin call the HTTP
+                        transport (CORS). Repeat for more origins. Use 'null'
+                        for sandboxed iframes such as Comet JavaScript panels,
+                        or '*' for any origin.
 ```
+
+### Hosting over HTTP
+
+`--transport http` serves MCP over
+[streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
+at `/mcp`, with a health check at `/health`. The server is stateless: each
+request is complete in itself, so you can run several copies behind a load
+balancer.
+
+With the default `--auth request`, the server has no Comet credentials of its
+own. Each request sends the caller's Comet API key, or a project token such as
+the one a JavaScript panel gets, and the tools act as that caller, with that
+caller's permissions:
+
+```bash
+comet-mcp --transport http --host 0.0.0.0 --port 8000 --allow-origin null
+```
+
+```
+POST /mcp
+Authorization: Bearer <Comet API key or project token>
+```
+
+- A request without a bearer token gets `401 Unauthorized`.
+- Cached tool results are kept per key, so callers never see each other's
+  results.
+- MCP resources (files such as CSV exports) are turned off, because they are
+  stored together on the server.
+- Serve it over HTTPS (for example behind a reverse proxy): the requests carry
+  API keys.
+- `--allow-origin null` lets sandboxed iframes, such as Comet JavaScript
+  panels, call the server from the browser. Any page can send `Origin: null`,
+  but no request gets anywhere without a Comet key.
+
+For a single user, `--auth server` uses the server's own `COMET_API_KEY`
+instead. Anyone who can reach the server then acts as that user, so keep it on
+`localhost`: in this mode the server accepts only requests addressed to its own
+host and port, and only browser origins you allowed, which blocks DNS
+rebinding attacks from web pages.
 
 ## 5. OpenTelemetry Observability
 
