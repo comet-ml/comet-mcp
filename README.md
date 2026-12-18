@@ -73,6 +73,7 @@ These need a `comet_ml` SDK with `comet_ml.views.javascript_panel`.
 - **`list_views(project_name, workspace)`** - List a project's dashboard views with their sections and panels
 - **`create_javascript_panel(project_name, code, ...)`** - Add a JavaScript panel to an existing view, or create a new view holding it
 - **`get_javascript_panel(project_name, view_id, chart_id, workspace)`** - Read a JavaScript panel's code, HTML, CSS and resources
+- **`get_python_panel(project_name, view_id, chart_id, workspace)`** - Read a Python panel's source code, for example to rewrite it as a JavaScript panel
 - **`update_javascript_panel(project_name, view_id, chart_id, ...)`** - Change a JavaScript panel's code, HTML, CSS, resources or title in place
 
 ### Tool Features

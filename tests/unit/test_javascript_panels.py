@@ -15,6 +15,7 @@ if not hasattr(views, "javascript_panel"):
 from comet_mcp.tools import (
     create_javascript_panel,
     get_javascript_panel,
+    get_python_panel,
     list_views,
     update_javascript_panel,
 )
@@ -146,6 +147,66 @@ class TestGetJavascriptPanel:
     def test_get__other_panel_type__raises(self, api):
         with pytest.raises(Exception, match="not a JavaScript panel"):
             get_javascript_panel("proj", "view1", "line1", workspace="ws")
+
+
+def _python_dashboard(**panel_fields) -> "views.View":
+    panel = {"chartType": "python", "chartId": "py1", "chartName": "Py"}
+    panel.update(panel_fields)
+    view = views.build_view("Main", sections=[views.Section("Metrics", [panel])])
+    view.template_id = "view1"
+    return view
+
+
+class TestGetPythonPanel:
+    def test_get__code_in_view__returned(self, api):
+        api.get_views.return_value = [_python_dashboard(code="print(1)")]
+
+        result = get_python_panel("proj", "view1", "py1", workspace="ws")
+
+        assert result == {
+            "view_id": "view1",
+            "chart_id": "py1",
+            "name": "Py",
+            "code": "print(1)",
+        }
+
+    def test_get__editor_panel__revision_fetched(self, api):
+        api.get_views.return_value = [
+            _python_dashboard(templateId="t1", revisionId="r1")
+        ]
+        api._client.server_url = "https://comet.example/"
+        api._client.get_from_endpoint.return_value = {"code": "print(2)"}
+
+        result = get_python_panel("proj", "view1", "py1", workspace="ws")
+
+        assert result["code"] == "print(2)"
+        api._client.get_from_endpoint.assert_called_once_with(
+            "code-panels/templates/t1/revisions/r1",
+            None,
+            alternate_base_url="https://comet.example/api/",
+        )
+
+    def test_get__library_panel__source_fetched(self, api):
+        api.get_views.return_value = [_python_dashboard(templateId="t1")]
+        api.get_code_panel_source.return_value = "print(3)"
+
+        result = get_python_panel("proj", "view1", "py1", workspace="ws")
+
+        assert result["code"] == "print(3)"
+        api.get_code_panel_source.assert_called_once_with("t1")
+
+    def test_get__code_unreadable__says_to_paste(self, api):
+        api.get_views.return_value = [
+            _python_dashboard(templateId="t1", revisionId="r1")
+        ]
+        api._client.get_from_endpoint.side_effect = Exception("401")
+
+        with pytest.raises(Exception, match="paste the code"):
+            get_python_panel("proj", "view1", "py1", workspace="ws")
+
+    def test_get__other_panel_type__raises(self, api):
+        with pytest.raises(Exception, match="not a Python panel"):
+            get_python_panel("proj", "view1", "js1", workspace="ws")
 
 
 class TestUpdateJavascriptPanel:
