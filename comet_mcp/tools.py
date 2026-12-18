@@ -1784,7 +1784,8 @@ def analyze_experiment_asset(
 # What panel code can rely on; shared by the JavaScript panel tools' docstrings.
 _JS_PANEL_GUIDE = """
     A JavaScript panel runs in a sandboxed iframe with the Comet JS SDK. Its code
-    defines one class extending Comet.Panel:
+    defines one class extending Comet.Panel. The class must be named MyPanel;
+    a class with any other name is not run and the panel stays blank:
 
         class MyPanel extends Comet.Panel {
           setup() {
@@ -1897,8 +1898,8 @@ def list_views(project_name: str, workspace: Optional[str] = None) -> Dict[str, 
     """
     List the saved dashboard views of a project, with each view's sections and
     panels. Use this to find the view_id and chart_id values that
-    create_javascript_panel, get_javascript_panel and update_javascript_panel
-    take.
+    create_javascript_panel, get_javascript_panel, update_javascript_panel and
+    get_python_panel take.
 
     Args:
         project_name: The name of the project
@@ -1985,6 +1986,79 @@ def get_javascript_panel(
             "css": code.get("css", ""),
             "resources": code.get("resources", []),
         }
+
+
+@_instrument_tool
+def get_python_panel(
+    project_name: str,
+    view_id: str,
+    chart_id: str,
+    workspace: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Read the Python source of a Python panel on a project dashboard view. The
+    code is returned as text and is not run. Use list_views to find the view_id
+    and chart_id.
+
+    To move a Python panel to JavaScript, read its code here, write a
+    Comet.Panel class that draws the same thing, and add it to the same view
+    with create_javascript_panel. The Python panel is left in place.
+
+    Args:
+        project_name: The name of the project
+        view_id: The id of the view holding the panel
+        chart_id: The id of the Python panel
+        workspace: The workspace name (defaults to the default workspace)
+
+    Returns:
+        Dictionary containing view_id, chart_id, name and code
+    """
+    with get_comet_api() as api:
+        target_workspace = _resolve_workspace(workspace)
+        view = _find_view(api, target_workspace, project_name, view_id)
+        panel = _find_panel(view, chart_id)
+        if panel.get("chartType") != "python":
+            raise Exception(
+                f"Panel '{chart_id}' is a '{panel.get('chartType')}' panel, "
+                "not a Python panel."
+            )
+        code = panel.get("code")
+        if not code:
+            try:
+                code = _stored_python_panel_code(
+                    api, panel.get("templateId"), panel.get("revisionId")
+                )
+            except Exception as error:
+                raise Exception(
+                    f"Could not read the code of Python panel '{chart_id}': "
+                    f"{error}. Ask the user to open the panel's editor in Comet "
+                    "and paste the code."
+                ) from error
+        return {
+            "view_id": view_id,
+            "chart_id": chart_id,
+            "name": panel.get("chartName", ""),
+            "code": code,
+        }
+
+
+def _stored_python_panel_code(
+    api: Any, template_id: Optional[str], revision_id: Optional[str]
+) -> str:
+    """The code a view's Python panel points to, kept outside the view."""
+    if not template_id:
+        raise Exception("the panel has no code and no template")
+    if not revision_id:
+        # A Panel library panel, referenced by its template alone.
+        return api.get_code_panel_source(template_id)
+    # A panel made in the UI editor; its revisions are not part of the REST v2 API.
+    client = api._client
+    revision = client.get_from_endpoint(
+        f"code-panels/templates/{template_id}/revisions/{revision_id}",
+        None,
+        alternate_base_url=client.server_url.rstrip("/") + "/api/",
+    )
+    return revision["code"]
 
 
 @_instrument_tool
