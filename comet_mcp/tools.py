@@ -356,11 +356,9 @@ def get_experiment_metric_data(
 
                 x_axis_values = metric_data[current_x_axis]
 
-                # Convert timestamps to datetime objects if needed
+                # Convert timestamps to readable UTC datetime strings
                 if current_x_axis == "timestamps":
-                    x_axis_values = [
-                        datetime.fromtimestamp(value) for value in x_axis_values
-                    ]
+                    x_axis_values = [format_datetime(value) for value in x_axis_values]
 
                 # Store metric data with metric name included
                 experiment_metrics[metric_name] = {
@@ -863,11 +861,9 @@ def get_experiment_training_progress(
                             x_values = metric[x_axis]
                             y_values = metric["values"]
 
-                            # Convert timestamps to datetime objects if needed
+                            # Convert timestamps to readable UTC datetime strings
                             if x_axis == "timestamps":
-                                x_values = [
-                                    datetime.fromtimestamp(val) for val in x_values
-                                ]
+                                x_values = [format_datetime(val) for val in x_values]
 
                             training_metrics[metric_name] = {
                                 "metric_name": metric_name,

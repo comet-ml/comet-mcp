@@ -16,6 +16,7 @@ from comet_mcp.tools import (
     list_projects,
     get_session_info,
     get_experiment_metric_data,
+    get_experiment_training_progress,
     get_all_experiments_summary,
     get_experiment_code,
     get_experiment_output,
@@ -1228,6 +1229,119 @@ class TestGetExperimentSummary:
 
         for key in ("final_metrics", "best_metrics", "min_metrics", "max_metrics"):
             assert result[key] == {}
+
+
+class TestGetExperimentMetricDataTimestamps:
+    """get_experiment_metric_data must handle x_axis="timestamps" in seconds and ms."""
+
+    def setup_method(self):
+        session_context.reset()
+        session_context.initialize()
+        from comet_mcp.tools import _clear_cache
+
+        _clear_cache()
+
+    @staticmethod
+    def _mock_api(mock_get_api, x_axis_key, x_values):
+        metric = {
+            "metricName": "accuracy",
+            "values": [0.1, 0.2],
+            x_axis_key: x_values,
+        }
+        mock_api = Mock()
+        mock_api.get_metrics_for_chart.return_value = {
+            "exp1": {"empty": False, "metrics": [metric]}
+        }
+        mock_get_api.return_value.__enter__.return_value = mock_api
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_timestamps_seconds(self, mock_get_api):
+        """Seconds (10 digits) convert to readable UTC ISO strings."""
+        self._mock_api(mock_get_api, "timestamps", [1704067200, 1704067260])
+
+        result = get_experiment_metric_data(["exp1"], ["accuracy"], x_axis="timestamps")
+
+        data = result["experiments"]["exp1"]["accuracy"]["data"]
+        assert data == [
+            ("2024-01-01T00:00:00+00:00", 0.1),
+            ("2024-01-01T00:01:00+00:00", 0.2),
+        ]
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_timestamps_milliseconds(self, mock_get_api):
+        """Milliseconds (13 digits) convert to readable UTC ISO strings."""
+        self._mock_api(mock_get_api, "timestamps", [1704067200000, 1704067260000])
+
+        result = get_experiment_metric_data(["exp1"], ["accuracy"], x_axis="timestamps")
+
+        data = result["experiments"]["exp1"]["accuracy"]["data"]
+        assert data == [
+            ("2024-01-01T00:00:00+00:00", 0.1),
+            ("2024-01-01T00:01:00+00:00", 0.2),
+        ]
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_result_is_json_serializable(self, mock_get_api):
+        """The returned data must be serializable (datetime objects are not)."""
+        import json as _json
+
+        self._mock_api(mock_get_api, "timestamps", [1704067200, 1704067260])
+
+        result = get_experiment_metric_data(["exp1"], ["accuracy"], x_axis="timestamps")
+
+        _json.dumps(result)
+
+
+class TestGetExperimentTrainingProgressTimestamps:
+    """get_experiment_training_progress must handle metrics that only have timestamps."""
+
+    def setup_method(self):
+        session_context.reset()
+        session_context.initialize()
+        from comet_mcp.tools import _clear_cache
+
+        _clear_cache()
+
+    @staticmethod
+    def _mock_api(mock_get_api, timestamps):
+        metric = {
+            "metricName": "loss",
+            "values": [1.0, 0.5],
+            "timestamps": timestamps,
+        }
+        mock_experiment = Mock()
+        mock_experiment.id = "exp123"
+        mock_experiment.name = "Progress Experiment"
+        mock_experiment.get_metrics_summary.return_value = [{"name": "loss"}]
+        mock_api = Mock()
+        mock_api.get_experiment_by_key.return_value = mock_experiment
+        mock_api.get_metrics_for_chart.return_value = {
+            "exp123": {"empty": False, "metrics": [metric]}
+        }
+        mock_get_api.return_value.__enter__.return_value = mock_api
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_timestamps_seconds(self, mock_get_api):
+        self._mock_api(mock_get_api, [1704067200, 1704067260])
+
+        result = get_experiment_training_progress("exp123", ["loss"])
+
+        assert result["training_metrics"]["loss"]["x_axis"] == "timestamps"
+        assert result["training_metrics"]["loss"]["data"] == [
+            ("2024-01-01T00:00:00+00:00", 1.0),
+            ("2024-01-01T00:01:00+00:00", 0.5),
+        ]
+
+    @patch("comet_mcp.tools.get_comet_api")
+    def test_timestamps_milliseconds(self, mock_get_api):
+        self._mock_api(mock_get_api, [1704067200000, 1704067260000])
+
+        result = get_experiment_training_progress("exp123", ["loss"])
+
+        assert result["training_metrics"]["loss"]["data"] == [
+            ("2024-01-01T00:00:00+00:00", 1.0),
+            ("2024-01-01T00:01:00+00:00", 0.5),
+        ]
 
 
 if __name__ == "__main__":
